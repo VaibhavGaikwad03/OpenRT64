@@ -52,6 +52,7 @@ int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
 	port->socket = socket;
 	port->lastidx = 0;
 	port->rejected_frames = 0;
+	port->wrong_register_frames = 0;
 	memset(port->rxbufstat, EC_BUF_EMPTY, sizeof(port->rxbufstat));
 	for (size_t idx = 0; idx < EC_MAXBUF; ++idx) {
 		uint8_t *frame = port->txbuf[idx];
@@ -76,7 +77,7 @@ void ecx_setbufstat(ecx_portt *port, uint8 idx, int state)
 
 uint8 ecx_getindex(ecx_portt *port)
 {
-	/* Only one synchronous request is in flight. Rotate indices between reads. */
+	/* The lab waits for each request before sending the next. */
 	uint8 idx = (port->lastidx + 1) % EC_MAXBUF;
 	__ASSERT_NO_MSG(port->rxbufstat[port->lastidx] == EC_BUF_EMPTY);
 	port->lastidx = idx;
@@ -107,13 +108,27 @@ static int match_frame(ecx_portt *port, uint8 idx, ssize_t received)
 	const size_t payload_bytes = port->txbuflength[idx] - ETH_HEADERSIZE;
 	const size_t wkc_offset = payload_bytes - EC_WKCSIZE;
 	const size_t cmd_offset = offsetof(ec_comt, command);
+	const size_t position_offset = offsetof(ec_comt, ADP);
+	const size_t register_offset = offsetof(ec_comt, ADO);
 	const uint8_t *request = port->txbuf[idx] + ETH_HEADERSIZE;
+	const uint8_t command = request[cmd_offset];
+	/* The low word of a logical address also stays unchanged in the reply. */
+	const bool fixed_address = command == EC_CMD_FPRD || command == EC_CMD_FPWR ||
+				   command == EC_CMD_LRW;
 	if (received < port->txbuflength[idx] ||
 	    sys_get_be16(ethernet + offsetof(ec_etherheadert, etype)) != ETH_P_ECAT ||
 	    sys_get_le16(payload) != EC_ECATTYPE + wkc_offset ||
-	    payload[offsetof(ec_comt, index)] != idx || payload[cmd_offset] != request[cmd_offset] ||
+	    payload[offsetof(ec_comt, index)] != idx || payload[cmd_offset] != command ||
+	    sys_get_le16(payload + offsetof(ec_comt, dlength)) !=
+		    sys_get_le16(request + offsetof(ec_comt, dlength)) ||
+	    (fixed_address && sys_get_le16(payload + position_offset) !=
+			      sys_get_le16(request + position_offset)) ||
 	    memcmp(ethernet + NET_ETH_ADDR_LEN, port->txbuf[idx] + NET_ETH_ADDR_LEN,
 		   NET_ETH_ADDR_LEN) != 0) {
+		return EC_NOFRAME;
+	}
+	if (sys_get_le16(payload + register_offset) != sys_get_le16(request + register_offset)) {
+		++port->wrong_register_frames;
 		return EC_NOFRAME;
 	}
 	memcpy(port->rxbuf[idx], payload, payload_bytes);

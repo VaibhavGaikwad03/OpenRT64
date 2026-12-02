@@ -7,7 +7,7 @@ if(NOT EXISTS "${SOEM_SOURCE_DIR}/include/soem/ec_options.h.in")
   message(FATAL_ERROR "Pass -DSOEM_SOURCE_DIR pointing to the pinned SOEM v2.0.0 checkout")
 endif()
 
-# Mirror the pinned release's defaults for the two core translation units.
+# Mirror the pinned release's defaults for the SOEM core.
 # SOEM's own CMake selects a platform file and has no Zephyr platform yet.
 set(EC_BUFSIZE EC_MAXECATFRAME)
 set(EC_MAXBUF 16)
@@ -53,7 +53,13 @@ target_sources(app PRIVATE src/main.c src/nicdrv.c src/osal.c)
 target_compile_options(app PRIVATE -Wall -Wextra -Werror)
 
 # Compile the upstream core separately so application warning flags stay local.
-add_library(soem_core STATIC "${SOEM_SOURCE_DIR}/src/ec_base.c" "${SOEM_SOURCE_DIR}/src/ec_main.c")
+add_library(soem_core STATIC
+  "${SOEM_SOURCE_DIR}/src/ec_base.c"
+  "${SOEM_SOURCE_DIR}/src/ec_coe.c"
+  "${SOEM_SOURCE_DIR}/src/ec_config.c"
+  "${SOEM_SOURCE_DIR}/src/ec_main.c"
+  "${SOEM_SOURCE_DIR}/src/ec_soe.c"
+)
 target_include_directories(soem_core PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/include"
   "${SOEM_SOURCE_DIR}/include" "${SOEM_SOURCE_DIR}/osal")
 target_link_libraries(soem_core PRIVATE zephyr_interface)

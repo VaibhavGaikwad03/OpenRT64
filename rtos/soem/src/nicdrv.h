@@ -8,6 +8,7 @@ typedef struct {
 	int socket;
 	int ifindex;
 	unsigned int rejected_frames;
+	unsigned int wrong_register_frames;
 	uint8 lastidx;
 	int txbuflength[EC_MAXBUF];
 	int rxbufstat[EC_MAXBUF];
