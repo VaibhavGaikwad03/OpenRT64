@@ -10,6 +10,11 @@ enum {
 	UNTOUCHED = 0x5a5a,
 	PDO_EXPECTED_WKC = 3,
 	PDO_REPEATED_CYCLES = 24,
+	PDO_LOSS_LIMIT = 3,
+	PDO_SAFE_OUTPUT = 0,
+	PDO_SAFE_INPUT = 0xa5,
+	PDO_PRIME_ATTEMPTS = 2,
+	AL_SM_WATCHDOG = 0x001b,
 };
 
 static ecx_contextt context;
@@ -19,6 +24,12 @@ static uint8_t io_map[2];
 struct pdo_sample {
 	uint8_t value;
 	bool fresh;
+};
+
+struct pdo_loop {
+	struct pdo_sample sample;
+	unsigned int invalid_cycles;
+	bool output_inhibited;
 };
 
 static bool check_read(const char *name, int timeout_us, int expected_wkc, uint16 expected_status,
@@ -88,6 +99,13 @@ static bool check_slave_state(const char *name, uint16_t expected)
 	return state == expected && slave->state == expected && slave->ALstatuscode == 0;
 }
 
+static bool request_slave_state(const char *name, uint16_t request, uint16_t expected)
+{
+	context.slavelist[1].state = request;
+	const int wkc = ecx_writestate(&context, 1);
+	return check_slave_state(name, expected) && wkc == 1;
+}
+
 static int exchange_pdo(struct pdo_sample *sample, uint8_t output, int timeout_us)
 {
 	const ec_slavet *slave = &context.slavelist[1];
@@ -102,14 +120,30 @@ static int exchange_pdo(struct pdo_sample *sample, uint8_t output, int timeout_u
 	return wkc;
 }
 
-static bool check_pdo_cycle(struct pdo_sample *sample, const char *name, uint8_t output,
+static int run_pdo_cycle(struct pdo_loop *loop, uint8_t output, int timeout_us)
+{
+	if (loop->output_inhibited) {
+		return EC_NOFRAME;
+	}
+	const int wkc = exchange_pdo(&loop->sample, output, timeout_us);
+	if (loop->sample.fresh) {
+		loop->invalid_cycles = 0;
+	} else if (++loop->invalid_cycles == PDO_LOSS_LIMIT) {
+		loop->output_inhibited = true;
+		*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
+	}
+	return wkc;
+}
+
+static bool check_pdo_cycle(struct pdo_loop *loop, const char *name, uint8_t output,
 			    int expected_wkc, uint8_t expected_raw, uint8_t expected_sample)
 {
 	const int timeout_us = expected_wkc == EC_NOFRAME ? LOSS_TIMEOUT_US : REPLY_TIMEOUT_US;
 	const int64_t start = k_uptime_ticks();
-	const int wkc = exchange_pdo(sample, output, timeout_us);
+	const int wkc = run_pdo_cycle(loop, output, timeout_us);
 	const uint64_t elapsed_us = k_ticks_to_us_floor64(k_uptime_ticks() - start);
 	const unsigned int raw = *context.slavelist[1].inputs;
+	const struct pdo_sample *sample = &loop->sample;
 	printk("SOEM pdo_%s working_counter=%d output=0x%02x raw_input=0x%02x "
 	       "sample=0x%02x fresh=%u elapsed_us=%llu\n",
 	       name, wkc, (unsigned int)output, raw, (unsigned int)sample->value,
@@ -117,6 +151,93 @@ static bool check_pdo_cycle(struct pdo_sample *sample, const char *name, uint8_t
 	return wkc == expected_wkc && raw == expected_raw && sample->value == expected_sample &&
 	       sample->fresh == (expected_wkc == PDO_EXPECTED_WKC) &&
 	       (wkc != EC_NOFRAME || elapsed_us >= (uint64_t)timeout_us);
+}
+
+static bool recover_pdo(struct pdo_loop *loop)
+{
+	const ec_slavet *slave = &context.slavelist[1];
+	ec_alstatust status = { 0 };
+	const int wkc = ecx_FPRD(&context.port, slave->configadr, ECT_REG_ALSTAT,
+				 sizeof(status), &status, REPLY_TIMEOUT_US);
+	const uint16_t state = etohs(status.alstatus);
+	const uint16_t code = etohs(status.alstatuscode);
+	printk("SOEM pdo_outage_state working_counter=%d al_status=0x%04x al_status_code=0x%04x\n",
+	       wkc, (unsigned int)state, (unsigned int)code);
+
+	uint16_t request;
+	if (wkc == 1 && state == (EC_STATE_SAFE_OP | EC_STATE_ERROR) && code == AL_SM_WATCHDOG) {
+		request = EC_STATE_SAFE_OP | EC_STATE_ACK;
+	} else if (wkc == 1 && (state == EC_STATE_OPERATIONAL || state == EC_STATE_SAFE_OP) &&
+		   code == 0) {
+		request = EC_STATE_SAFE_OP;
+	} else {
+		return false;
+	}
+	if (!request_slave_state("fallback_safe_op", request, EC_STATE_SAFE_OP)) {
+		return false;
+	}
+
+	/* Keep recovery traffic separate from the application sample until OP is verified. */
+	struct pdo_sample probe = { 0 };
+	for (unsigned int attempt = 1; attempt <= PDO_PRIME_ATTEMPTS; ++attempt) {
+		const int prime_wkc = exchange_pdo(&probe, PDO_SAFE_OUTPUT, LOSS_TIMEOUT_US);
+		printk("SOEM pdo_reprime attempt=%u working_counter=%d fresh=%u\n",
+		       attempt, prime_wkc, (unsigned int)probe.fresh);
+		if (probe.fresh && probe.value == PDO_SAFE_INPUT) {
+			break;
+		}
+		if (attempt == PDO_PRIME_ATTEMPTS) {
+			return false;
+		}
+	}
+	if (!request_slave_state("reentered_op", EC_STATE_OPERATIONAL, EC_STATE_OPERATIONAL)) {
+		return false;
+	}
+	const int op_wkc = exchange_pdo(&probe, PDO_SAFE_OUTPUT, LOSS_TIMEOUT_US);
+	printk("SOEM pdo_safe_output_in_op working_counter=%d output=0x00 input=0x%02x fresh=%u\n",
+	       op_wkc, (unsigned int)probe.value, (unsigned int)probe.fresh);
+	if (!probe.fresh || probe.value != PDO_SAFE_INPUT) {
+		return false;
+	}
+	loop->invalid_cycles = 0;
+	loop->output_inhibited = false;
+	return true;
+}
+
+static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t first_output,
+			     uint8_t resumed_output, bool expect_recovery)
+{
+	const uint8_t last_input = loop->sample.value;
+	for (unsigned int i = 0; i < PDO_LOSS_LIMIT; ++i) {
+		const uint8_t output = first_output + i;
+		if (!check_pdo_cycle(loop, name, output, EC_NOFRAME, last_input, last_input) ||
+		    loop->invalid_cycles != i + 1 ||
+		    loop->output_inhibited != (i + 1 == PDO_LOSS_LIMIT)) {
+			return false;
+		}
+	}
+	const int inhibited_wkc = run_pdo_cycle(loop, resumed_output, LOSS_TIMEOUT_US);
+	const unsigned int output = *context.slavelist[1].outputs;
+	printk("SOEM pdo_inhibited case=%s invalid_cycles=%u output=0x%02x fresh=%u\n",
+	       name, loop->invalid_cycles, output, (unsigned int)loop->sample.fresh);
+	if (inhibited_wkc != EC_NOFRAME || output != PDO_SAFE_OUTPUT || loop->sample.fresh) {
+		return false;
+	}
+	const bool recovered = recover_pdo(loop);
+	if (recovered != expect_recovery || loop->sample.fresh || loop->sample.value != last_input ||
+	    loop->output_inhibited == recovered) {
+		return false;
+	}
+	if (!recovered) {
+		const int held_wkc = run_pdo_cycle(loop, resumed_output, LOSS_TIMEOUT_US);
+		const unsigned int held_output = *context.slavelist[1].outputs;
+		printk("SOEM pdo_recovery_blocked output=0x%02x fresh=%u\n", held_output,
+		       (unsigned int)loop->sample.fresh);
+		return held_wkc == EC_NOFRAME && held_output == PDO_SAFE_OUTPUT && !loop->sample.fresh;
+	}
+	const uint8_t resumed_input = resumed_output ^ 0xa5;
+	return check_pdo_cycle(loop, "resumed", resumed_output, PDO_EXPECTED_WKC,
+			       resumed_input, resumed_input);
 }
 
 static bool check_pdo(void)
@@ -136,34 +257,35 @@ static bool check_pdo(void)
 		return false;
 	}
 
-	struct pdo_sample sample = { 0 };
-	if (!check_pdo_cycle(&sample, "prime", 0, PDO_EXPECTED_WKC, 0xa5, 0xa5)) {
-		return false;
-	}
-	context.slavelist[1].state = EC_STATE_OPERATIONAL;
-	const int state_wkc = ecx_writestate(&context, 1);
-	if (!check_slave_state("operational", EC_STATE_OPERATIONAL) || state_wkc != 1) {
+	struct pdo_loop loop = { 0 };
+	if (!check_pdo_cycle(&loop, "prime", PDO_SAFE_OUTPUT, PDO_EXPECTED_WKC,
+			     PDO_SAFE_INPUT, PDO_SAFE_INPUT) ||
+	    !request_slave_state("operational", EC_STATE_OPERATIONAL, EC_STATE_OPERATIONAL)) {
 		return false;
 	}
 
-	const bool normal = check_pdo_cycle(&sample, "valid", 0x12, PDO_EXPECTED_WKC, 0xb7, 0xb7);
-	const bool loss = check_pdo_cycle(&sample, "lost", 0x27, EC_NOFRAME, 0xb7, 0xb7);
-	const bool partial = check_pdo_cycle(&sample, "low_wkc", 0x36, 2, 0xe1, 0xb7);
-	const bool recovery = check_pdo_cycle(&sample, "recovery", 0x48, PDO_EXPECTED_WKC, 0xed, 0xed);
+	const bool normal = check_pdo_cycle(&loop, "valid", 0x12, PDO_EXPECTED_WKC, 0xb7, 0xb7);
+	const bool loss = check_pdo_cycle(&loop, "lost", 0x27, EC_NOFRAME, 0xb7, 0xb7);
+	const bool partial = check_pdo_cycle(&loop, "low_wkc", 0x36, 2, 0xe1, 0xb7);
+	const bool recovery = check_pdo_cycle(&loop, "recovery", 0x48, PDO_EXPECTED_WKC, 0xed, 0xed);
 
 	unsigned int valid_cycles = 0;
 	for (unsigned int i = 0; i < PDO_REPEATED_CYCLES; ++i) {
 		const uint8_t output = 0x80 + i;
-		const int wkc = exchange_pdo(&sample, output, REPLY_TIMEOUT_US);
-		if (wkc == PDO_EXPECTED_WKC && sample.fresh && sample.value == (output ^ 0xa5)) {
+		const int wkc = run_pdo_cycle(&loop, output, REPLY_TIMEOUT_US);
+		if (wkc == PDO_EXPECTED_WKC && loop.sample.fresh && loop.sample.value == (output ^ 0xa5)) {
 			++valid_cycles;
 		} else {
 			printk("SOEM pdo_cycle_failed cycle=%u working_counter=%d sample=0x%02x fresh=%u\n",
-			       i, wkc, (unsigned int)sample.value, (unsigned int)sample.fresh);
+			       i, wkc, (unsigned int)loop.sample.value, (unsigned int)loop.sample.fresh);
 		}
 	}
 	printk("SOEM pdo_repeated passing=%u total=%u\n", valid_cycles, PDO_REPEATED_CYCLES);
-	return normal && loss && partial && recovery && valid_cycles == PDO_REPEATED_CYCLES;
+	const bool watchdog = check_pdo_outage(&loop, "watchdog_loss", 0x31, 0x4b, true);
+	const bool reply_loss = watchdog && check_pdo_outage(&loop, "reply_loss", 0x61, 0x6b, true);
+	const bool blocked = reply_loss && check_pdo_outage(&loop, "prime_loss", 0x71, 0x7b, false);
+	return normal && loss && partial && recovery && valid_cycles == PDO_REPEATED_CYCLES &&
+	       blocked;
 }
 
 static bool check_no_slave(void)

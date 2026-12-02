@@ -13,6 +13,10 @@ ALCTL, ALSTAT, PDICTL = 0x0120, 0x0130, 0x0140
 EEPCFG, EEPCTL, EEPDAT = 0x0500, 0x0502, 0x0508
 FMMU0, SM0 = 0x0600, 0x0800
 INIT, PRE_OP, SAFE_OP, OP, ACK = 1, 2, 4, 8, 0x10
+AL_ERROR = 0x10
+AL_SM_WATCHDOG = 0x001B
+SAFE_OUTPUT = 0
+WATCHDOG_MISSED_OUTPUTS = 2
 STATION = 0x1001
 EEPROM_IDENTITY = {0x08: 0x00005264, 0x0A: 0x00000064, 0x0C: 0x00010002, 0x0E: 0x12345678}
 OUTPUT_RAM, INPUT_RAM = 0x1000, 0x1100
@@ -95,6 +99,7 @@ class Datagram:
 class SyntheticSlave:
     def __init__(self):
         self.state = INIT
+        self.al_status_code = 0
         self.station = 0
         self.eeprom_pdi = False
         self.eeprom_address = None
@@ -106,7 +111,23 @@ class SyntheticSlave:
         self.op_observed = False
         self.pdo_registers = set()
         self.primed = False
-        self.output = 0
+        self.output = SAFE_OUTPUT
+        self.missed_outputs = 0
+
+    def enter_safe_op(self, status_code=0):
+        self.state = SAFE_OP
+        self.al_status_code = status_code
+        self.safe_op_observed = False
+        self.op_observed = False
+        self.primed = False
+        self.output = SAFE_OUTPUT
+
+    def miss_output(self):
+        # Advance the synthetic watchdog once per blocked output PDO opportunity.
+        if self.state == OP:
+            self.missed_outputs += 1
+            if self.missed_outputs == WATCHDOG_MISSED_OUTPUTS:
+                self.enter_safe_op(AL_SM_WATCHDOG)
 
     def exchange(self, request):
         cmd, pos, reg, data = request.command, request.position, request.register, request.data
@@ -126,16 +147,17 @@ class SyntheticSlave:
 
     def process_data(self, request):
         ready = ((self.state == SAFE_OP and self.safe_op_observed) or
-                 (self.state == OP and self.op_observed))
+                 (self.state == OP and self.op_observed)) and not self.al_status_code
         if ((request.command, request.position, request.register, len(request.data)) != (LRW, 0, 0, 2) or
                 not ready):
             raise RuntimeError(f"Unexpected PDO datagram in state {self.state}: {request.frame.hex()}.")
         if self.state == SAFE_OP:
-            if request.data[0] != 0:
+            if request.data[0] != SAFE_OUTPUT:
                 raise RuntimeError("SAFE-OP must be primed with the safe output.")
             self.primed = True
         else:
             self.output = request.data[0]
+            self.missed_outputs = 0
         return bytes((request.data[0], self.output ^ 0xa5))
 
     def read(self, cmd, reg, length):
@@ -166,9 +188,10 @@ class SyntheticSlave:
         if reg == ALSTAT and length == 6:
             self.init_observed |= self.state == INIT
             self.preop_observed |= self.state == PRE_OP
-            self.safe_op_observed |= self.state == SAFE_OP
+            self.safe_op_observed |= self.state == SAFE_OP and self.al_status_code == 0
             self.op_observed |= self.state == OP
-            return struct.pack("<HHH", self.state, 0, 0)
+            status = self.state | (AL_ERROR if self.al_status_code else 0)
+            return struct.pack("<HHH", status, 0, self.al_status_code)
         return None
 
     def write(self, cmd, reg, data):
@@ -190,6 +213,7 @@ class SyntheticSlave:
                 return True
         if cmd == BWR and reg == ALCTL and data == struct.pack("<H", ACK | INIT):
             self.state = INIT
+            self.al_status_code = 0
             return True
         if cmd == FPWR and reg == ALCTL and data == struct.pack("<H", ACK | PRE_OP):
             if not (self.state == INIT and self.init_observed and
@@ -201,13 +225,21 @@ class SyntheticSlave:
             self.pdo_registers.add(reg)
             return True
         if cmd == FPWR and reg == ALCTL and data == struct.pack("<H", SAFE_OP):
-            if self.state != PRE_OP or self.pdo_registers != PDO_REGISTERS.keys() or not self.eeprom_pdi:
-                raise RuntimeError("SAFE-OP was requested before the PDO registers and PDI handoff.")
-            self.state = SAFE_OP
+            configured = self.pdo_registers == PDO_REGISTERS.keys() and self.eeprom_pdi
+            if not ((self.state == PRE_OP and configured) or
+                    (self.state in (OP, SAFE_OP) and self.al_status_code == 0)):
+                raise RuntimeError("Unexpected SAFE-OP request.")
+            self.enter_safe_op()
+            return True
+        if cmd == FPWR and reg == ALCTL and data == struct.pack("<H", ACK | SAFE_OP):
+            if self.state != SAFE_OP or self.al_status_code != AL_SM_WATCHDOG:
+                raise RuntimeError("SAFE-OP acknowledgement requires a latched watchdog error.")
+            self.enter_safe_op()
             return True
         if cmd == FPWR and reg == ALCTL and data == struct.pack("<H", OP):
-            if self.state != SAFE_OP or not self.primed:
+            if self.state != SAFE_OP or self.al_status_code or not self.primed:
                 raise RuntimeError("OP was requested before a safe output PDO.")
             self.state = OP
+            self.missed_outputs = 0
             return True
         return False

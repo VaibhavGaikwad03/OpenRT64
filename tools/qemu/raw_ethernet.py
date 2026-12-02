@@ -6,7 +6,9 @@ import struct
 import subprocess
 
 from control import receive_exact
-from ethercat_slave import ACK, ALCTL, BWR, BRD, DLALIAS, INIT, LRW, TYPE, Datagram, SyntheticSlave
+from ethercat_slave import (ACK, ALCTL, AL_SM_WATCHDOG, BWR, BRD, DLALIAS, INIT, LRW, OP,
+                            SAFE_OP, SAFE_OUTPUT, TYPE, WATCHDOG_MISSED_OUTPUTS, Datagram,
+                            SyntheticSlave)
 
 
 def receive_frame(peer):
@@ -70,6 +72,9 @@ def exchange_soem(peer):
     slave = SyntheticSlave()
     previous = exchange_discovery(peer, slave, recovery)
     previous = exchange_pdo(peer, slave, previous)
+    previous = exchange_pdo_outage(peer, slave, previous, 0x31, 0x4b, block_outputs=True)
+    previous = exchange_pdo_outage(peer, slave, previous, 0x61, 0x6b)
+    previous = exchange_pdo_outage(peer, slave, previous, 0x71, None)
     expect_empty_scan(peer, previous)
 
 
@@ -135,6 +140,69 @@ def exchange_pdo(peer, slave, previous):
                   f"and injected late and wrong-address LRW replies.", flush=True)
             return previous
     raise RuntimeError(f"PDO exchange stopped after {cycle} cycles.")
+
+
+def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=False):
+    missed = range(first, first + 3)
+    prime_start = len(missed)
+    commands = (*missed, SAFE_OUTPUT, SAFE_OUTPUT)
+    if resumed is not None:
+        commands += (SAFE_OUTPUT, resumed)
+    bad_primes = 2 if resumed is None else 1
+    prior_output = slave.output
+    cycle = 0
+    for _ in range(64):
+        frame = receive_frame(peer)
+        if frame == previous:
+            continue
+        previous = frame
+        request = Datagram.parse(frame)
+        if request.command != LRW:
+            if cycle < prime_start:
+                raise RuntimeError("The master handled the outage before three invalid cycles.")
+            send_frame(peer, slave.exchange(request))
+            continue
+
+        output = commands[cycle]
+        if (request.position, request.register, len(request.data)) != (0, 0, 2) or request.data[0] != output:
+            raise RuntimeError(f"PDO outage cycle {cycle} expected output 0x{output:02x}: {frame.hex()}.")
+
+        if cycle < prime_start:
+            if block_outputs:
+                slave.miss_output()
+                watchdog_tripped = cycle + 1 >= WATCHDOG_MISSED_OUTPUTS
+                expected_output = SAFE_OUTPUT if watchdog_tripped else prior_output
+            else:
+                slave.process_data(request)
+                expected_output = output
+            if slave.output != expected_output:
+                raise RuntimeError(f"Unexpected applied output during PDO outage cycle {cycle}.")
+        elif cycle < prime_start + bad_primes:
+            if slave.state != SAFE_OP or not slave.safe_op_observed or slave.output != SAFE_OUTPUT:
+                raise RuntimeError("The first recovery PDO arrived before clean SAFE-OP with safe output.")
+            send_frame(peer, request.reply(bytes((output, 0xe1)), 2))
+        else:
+            expected_state = SAFE_OP if cycle == prime_start + 1 else OP
+            if slave.state != expected_state:
+                raise RuntimeError(f"Unexpected slave state {slave.state} in recovery cycle {cycle}.")
+            data = slave.process_data(request)
+            if slave.output != output:
+                raise RuntimeError(f"Unexpected applied output after PDO outage cycle {cycle}.")
+            send_frame(peer, request.reply(data, 3))
+
+        cycle += 1
+        if cycle == prime_start:
+            state = (SAFE_OP, AL_SM_WATCHDOG) if block_outputs else (OP, 0)
+            if (slave.state, slave.al_status_code) != state:
+                raise RuntimeError("The slave reported the wrong state after sustained PDO loss.")
+        if cycle == len(commands):
+            if resumed is None:
+                print("SOEM fixture verified SAFE-OP with safe outputs after failed priming.", flush=True)
+            else:
+                case = "blocked outputs and watchdog trip" if block_outputs else "lost replies with outputs applied"
+                print(f"SOEM fixture verified PDO recovery after {case}.", flush=True)
+            return previous
+    raise RuntimeError(f"PDO outage exchange stopped after {cycle} cycles.")
 
 
 def expect_empty_scan(peer, previous):

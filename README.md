@@ -31,7 +31,7 @@ CPUID describes what this Windows session can see. For example, the VMX bit is c
 | Periodic release, deadline accounting, preemption, priority inheritance, IRQ events and bounded memory | Tested on single-vCPU Zephyr under QEMU TCG at both release rates. |
 | Watchdog | Timer-backed fault notification and a late-heartbeat latch tested under load in QEMU. Independent hardware watchdog qualification is pending. |
 | Windows diagnostics and C/C++ SDK | Status queries tested over QEMU serial. The frame codec and bounded ring passed Zephyr and Windows tests, including live exchange between two Windows processes. Cross-VM mapping and the production management API are pending. |
-| Raw Ethernet and SOEM | Zephyr SOEM v2.0.0 discovered a synthetic slave on emulated e1000, reached OP and exchanged fixed one-byte PDOs. Lost and low-working-counter replies withheld a fresh input sample. Physical Realtek NIC and slave testing remain open. |
+| Raw Ethernet and SOEM | Zephyr SOEM v2.0.0 discovered a synthetic slave on emulated e1000 and exchanged fixed one-byte PDOs in OP. Sustained reply loss inhibited application outputs and triggered SAFE-OP recovery. Physical Realtek NIC and slave testing remain open. |
 | ACRN in the Windows-hosted QEMU lab | Blocked by missing guest APIC virtualization controls even with WSL2 KVM. |
 | Xen in the Windows-hosted QEMU lab | BIOS HVM and pinned Zephyr boot tested with disjoint virtual CPU pools. The nested guest failed the 1 ms timing suite. |
 | Physical core reservation, timer and interrupt routing | Physical qualification is pending. |

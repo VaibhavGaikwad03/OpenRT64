@@ -105,8 +105,22 @@ The fixture now serves fixed RxPDO, TxPDO and SyncManager categories in its SII 
 
 The fixture delivers the late answer from the lost cycle and a reply with the current index but a wrong logical address before the valid recovery reply. The guest then verifies 24 more OP cycles, passing through the 16-index wrap, and repeats the silent discovery check. The initial mapping build failed to link because the additional upstream code references `osal_current_time` for error timestamps. The Zephyr port now timestamps those diagnostics with guest uptime. The failed build is recorded in `soem-pdo-probe.log`.
 
-On 3 December 2026, a clean build passed ten consecutive QEMU boots with 29 PDO attempts per boot, including all 24 repeated OP cycles on every boot. The 80 ms lost-reply check took 80.4–89.9 ms of guest time. The standalone raw Ethernet test also passed. Evidence is in `soem-pdo-validation.log`, `soem-zephyr-01.log` through `soem-zephyr-10.log` and `raw-ethernet-pdo-regression.log` under the lab's `logs` directory.
+On 3 December 2026, a clean build passed ten consecutive QEMU boots with 29 PDO attempts per boot, including all 24 repeated OP cycles on every boot. The 80 ms lost-reply check took 80.4–89.9 ms of guest time. The standalone raw Ethernet test also passed. Evidence is in `soem-pdo-validation.log`, `soem-pdo/soem-zephyr-01.log` through `soem-pdo/soem-zephyr-10.log` and `raw-ethernet-pdo-regression.log` under the lab's `logs` directory.
 
-The lost-reply test models a slave that processed the output and whose response was withheld. Cycle exchanges run back-to-back in the guest with per-reply timeouts. Matching headers after index reuse still allow indistinguishable stale replies. Prolonged loss, output watchdog behavior, physical cable loss, mailbox protocols, distributed clocks, redundant links, physical latency, the Realtek NIC and physical slaves remain open.
+### Sustained PDO loss and SAFE-OP recovery
+
+The guest inhibits application PDO output after three consecutive invalid cycles and sets its local output byte to zero. The fixture checks whether the slave applied an output independently of whether the master received a reply.
+
+| Fault injected | Slave behavior | Guest behavior |
+| --- | --- | --- |
+| Output PDOs blocked before reaching the slave | The modeled SyncManager watchdog trips on the second blocked opportunity and drives the synthetic output to zero. AL status is `0x0014` with watchdog code `0x001b`. | Reads the status after the third timeout, acknowledges the watchdog error and confirms clean SAFE-OP. |
+| Only the PDO replies withheld | The slave remains in OP and applies all three output bytes while the replies are missing. | Requests SAFE-OP after the third timeout. The fixture checks that the transition drives the output to zero. |
+| PDO replies withheld and both SAFE-OP primes return WKC 2 | The fixture verifies zero output in SAFE-OP and expects the silent rescan next. | Stays inhibited with the last application input marked stale. |
+
+In the two recovery cases, the first zero-output prime returns WKC 2 and the second returns WKC 3. The guest confirms OP, completes one zero-output cycle in OP and then resumes application commands. The application sample stays stale until the first successful application exchange in OP. [EtherCAT state-machine sequence](https://www.ethercat.org/download/documents/EtherCAT_Device_Protocol_Poster.pdf) · [Pinned SOEM watchdog status code](https://github.com/OpenEtherCATsociety/SOEM/blob/304d1c05eab77dc0d426f1a5cf09c8cc7dc03713/src/ec_print.c#L116)
+
+On 3 December 2026, `--target soem --clean --repeat 10` passed all ten boots and all 30 outage cases. Each boot also passed the earlier PDO tests and the final silent rescan. The standalone raw Ethernet regression passed. The lab's `logs` directory contains `soem-pdo-outage-validation.log`, `soem-zephyr-01.log` through `soem-zephyr-10.log` and `raw-ethernet-outage-regression.log`.
+
+The fixture uses blocked PDO opportunities as a deterministic watchdog trigger. The guest executes back-to-back exchanges with an 80 ms timeout in the outage tests. Physical watchdog duration, safe output levels, cable loss, scheduled 1 ms PDO timing, mailbox protocols, distributed clocks, redundant links, the Realtek NIC and physical slaves remain open. Matching headers after index reuse still allow indistinguishable stale replies.
 
 The lab links SOEM under its GPLv3 option and keeps the dependency outside the original OpenRT64 source. Before distributing the linked firmware, review the corresponding source and notice requirements for the entire build. [Pinned SOEM licence](https://github.com/OpenEtherCATsociety/SOEM/blob/304d1c05eab77dc0d426f1a5cf09c8cc7dc03713/LICENSE.md)
