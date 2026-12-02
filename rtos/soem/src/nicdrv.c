@@ -1,0 +1,179 @@
+/* SPDX-License-Identifier: MIT */
+#include <errno.h>
+#include <string.h>
+#include <soem/soem.h>
+#include <zephyr/kernel.h>
+/* Zephyr's IPv4-disabled fallback leaves parameters unused. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/socket.h>
+#pragma GCC diagnostic pop
+#include <zephyr/sys/byteorder.h>
+
+enum { MIN_FRAME_BYTES = 60 };
+
+static struct sockaddr_ll packet_address(int ifindex)
+{
+	return (struct sockaddr_ll) {
+		.sll_family = AF_PACKET,
+		.sll_protocol = htons(ETH_P_ECAT),
+		.sll_ifindex = ifindex,
+	};
+}
+
+int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
+{
+	if (secondary) {
+		return 0;
+	}
+	port->socket = -1;
+	if (!ifname || strcmp(ifname, "default") != 0) {
+		return 0;
+	}
+	struct net_if *iface = net_if_get_default();
+	if (!iface || !net_if_is_up(iface)) {
+		return 0;
+	}
+	const struct net_linkaddr *mac = net_if_get_link_addr(iface);
+	if (!mac || mac->len != NET_ETH_ADDR_LEN) {
+		return 0;
+	}
+	port->ifindex = net_if_get_by_iface(iface);
+	const struct sockaddr_ll link = packet_address(port->ifindex);
+	const int socket = zsock_socket(AF_PACKET, SOCK_RAW, link.sll_protocol);
+	if (socket < 0) {
+		return 0;
+	}
+	if (zsock_bind(socket, (const struct sockaddr *)&link, sizeof(link)) < 0) {
+		zsock_close(socket);
+		return 0;
+	}
+	port->socket = socket;
+	port->lastidx = 0;
+	port->rejected_frames = 0;
+	memset(port->rxbufstat, EC_BUF_EMPTY, sizeof(port->rxbufstat));
+	for (size_t idx = 0; idx < EC_MAXBUF; ++idx) {
+		uint8_t *frame = port->txbuf[idx];
+		memset(frame, 0xff, NET_ETH_ADDR_LEN);
+		memcpy(frame + NET_ETH_ADDR_LEN, mac->addr, NET_ETH_ADDR_LEN);
+		sys_put_be16(ETH_P_ECAT, frame + offsetof(ec_etherheadert, etype));
+	}
+	return 1;
+}
+
+int ecx_closenic(ecx_portt *port)
+{
+	const int socket = port->socket;
+	port->socket = -1;
+	return socket < 0 ? 0 : zsock_close(socket);
+}
+
+void ecx_setbufstat(ecx_portt *port, uint8 idx, int state)
+{
+	port->rxbufstat[idx] = state;
+}
+
+uint8 ecx_getindex(ecx_portt *port)
+{
+	/* Only one synchronous request is in flight. Rotate indices between reads. */
+	uint8 idx = (port->lastidx + 1) % EC_MAXBUF;
+	__ASSERT_NO_MSG(port->rxbufstat[port->lastidx] == EC_BUF_EMPTY);
+	port->lastidx = idx;
+	port->rxbufstat[idx] = EC_BUF_ALLOC;
+	return idx;
+}
+
+int ecx_outframe_red(ecx_portt *port, uint8 idx)
+{
+	uint8_t *frame = port->txbuf[idx];
+	const size_t length = port->txbuflength[idx];
+	const size_t wire_bytes = MAX(length, MIN_FRAME_BYTES);
+	memset(frame + length, 0, wire_bytes - length);
+	const struct sockaddr_ll link = packet_address(port->ifindex);
+	const ssize_t sent = zsock_sendto(port->socket, frame, wire_bytes, ZSOCK_MSG_DONTWAIT,
+					 (const struct sockaddr *)&link, sizeof(link));
+	if (sent != (ssize_t)wire_bytes) {
+		return -1;
+	}
+	port->rxbufstat[idx] = EC_BUF_TX;
+	return sent;
+}
+
+static int match_frame(ecx_portt *port, uint8 idx, ssize_t received)
+{
+	const uint8_t *ethernet = port->incoming;
+	const uint8_t *payload = ethernet + ETH_HEADERSIZE;
+	const size_t payload_bytes = port->txbuflength[idx] - ETH_HEADERSIZE;
+	const size_t wkc_offset = payload_bytes - EC_WKCSIZE;
+	const size_t cmd_offset = offsetof(ec_comt, command);
+	const uint8_t *request = port->txbuf[idx] + ETH_HEADERSIZE;
+	if (received < port->txbuflength[idx] ||
+	    sys_get_be16(ethernet + offsetof(ec_etherheadert, etype)) != ETH_P_ECAT ||
+	    sys_get_le16(payload) != EC_ECATTYPE + wkc_offset ||
+	    payload[offsetof(ec_comt, index)] != idx || payload[cmd_offset] != request[cmd_offset] ||
+	    memcmp(ethernet + NET_ETH_ADDR_LEN, port->txbuf[idx] + NET_ETH_ADDR_LEN,
+		   NET_ETH_ADDR_LEN) != 0) {
+		return EC_NOFRAME;
+	}
+	memcpy(port->rxbuf[idx], payload, payload_bytes);
+	port->rxbufstat[idx] = EC_BUF_COMPLETE;
+	return sys_get_le16(payload + wkc_offset);
+}
+
+static int64_t uptime_us(void)
+{
+	return k_ticks_to_us_floor64(k_uptime_ticks());
+}
+
+static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline)
+{
+	struct zsock_pollfd ready = { .fd = port->socket, .events = ZSOCK_POLLIN };
+	for (int64_t remaining = deadline - uptime_us(); remaining > 0;
+	     remaining = deadline - uptime_us()) {
+		const int polled = zsock_poll(&ready, 1, (remaining + 999) / 1000);
+		if (polled == 0) {
+			continue;
+		}
+		if (polled < 0 || !(ready.revents & ZSOCK_POLLIN) || uptime_us() >= deadline) {
+			break;
+		}
+		const ssize_t received = zsock_recv(port->socket, port->incoming,
+						   sizeof(port->incoming), ZSOCK_MSG_DONTWAIT);
+		if (received < 0 && errno != EAGAIN) {
+			break;
+		}
+		if (received < 0) {
+			continue;
+		}
+		const int wkc = match_frame(port, idx, received);
+		if (wkc >= 0) {
+			return wkc;
+		}
+		++port->rejected_frames;
+	}
+	return EC_NOFRAME;
+}
+
+int ecx_waitinframe(ecx_portt *port, uint8 idx, int timeout)
+{
+	if (port->rxbufstat[idx] != EC_BUF_TX) {
+		return EC_NOFRAME;
+	}
+	return wait_until(port, idx, uptime_us() + timeout);
+}
+
+int ecx_srconfirm(ecx_portt *port, uint8 idx, int timeout)
+{
+	const int64_t deadline = uptime_us() + timeout;
+	for (int64_t now = uptime_us(); now < deadline; now = uptime_us()) {
+		if (ecx_outframe_red(port, idx) < 0) {
+			break;
+		}
+		const int wkc = wait_until(port, idx, MIN(deadline, uptime_us() + EC_TIMEOUTRET));
+		if (wkc >= 0) {
+			return wkc;
+		}
+	}
+	return EC_NOFRAME;
+}

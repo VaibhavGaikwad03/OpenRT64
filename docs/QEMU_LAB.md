@@ -1,0 +1,51 @@
+# QEMU periodic workload lab
+
+## Build and run
+
+Use the current Windows x64 installation with PowerShell, Git, and 7-Zip. The setup defaults to `%ProgramFiles%\7-Zip\7z.exe`. Pass `-SevenZip` with the full path if 7-Zip is elsewhere. Downloads, the local west workspace, builds and logs live under `build\lab` by default. If that path contains spaces, set `OPENRT64_LAB_DIR` to a writable directory without spaces, such as `D:\OpenRT64-QEMU-Lab`. Zephyr 4.4.1 passes some of its own include paths to GCC without quotes. Run these commands from the source directory.
+
+```powershell
+# Set $env:OPENRT64_LAB_DIR first if the default lab path contains spaces.
+$lab = if ($env:OPENRT64_LAB_DIR) { $env:OPENRT64_LAB_DIR } else { '.\build\lab' }
+.\tools\qemu\setup.ps1
+& (Join-Path $lab 'venv\Scripts\python.exe') .\tools\qemu\run.py --clean --repeat 5
+```
+
+The default run includes the stock sample, 1 ms and 100 µs guests, control and raw Ethernet. Use `--target smoke` or `--target periodic` to reproduce the original tests. The GPLv3 SOEM loopback guest runs separately with `--target soem`. Serial logs are saved under `logs` in the selected lab directory. The periodic guests report each case and exit using QEMU's debug-exit device. The current runner requires nine pass markers and the correct exit code. [Component tests](COMPONENT_LAB.md)
+
+## Configuration and test method
+
+| Component | Pinned configuration |
+| --- | --- |
+| Zephyr | v4.4.1, commit `1f6485eca25431b5ff27ce9a754218c9e559bbbb`, `qemu_x86_64/atom` |
+| Cross-toolchain | Zephyr SDK 1.0.1, x86-64 GNU GCC 14.3.0 and binutils 2.43.1 |
+| Emulator | QEMU 10.0.2 bundled with the SDK, single-threaded TCG, q35 and 32 MiB guest RAM |
+| Host build tools | Portable CPython 3.12.12, west 1.5.0, CMake 4.1.2, Ninja 1.13.0 and the pinned [Python requirements](../tools/qemu/requirements.txt) |
+| Periodic guest | One vCPU, instruction-counted virtual clock, tickless Zephyr HPET clock at 10,000 ticks/s, application warnings treated as errors |
+
+The stock sample uses the board's two-vCPU default. The periodic guest uses one vCPU so the order of preemption and inheritance can be checked on a single scheduler. QEMU loads the guest from split ELF images via the board's multiboot method. Both guests run with no network adapter and no attached disk. The emulator uses TCG on the existing Windows host. [Zephyr board documentation](https://docs.zephyrproject.org/latest/boards/qemu/x86_64/doc/index.html) · [Zephyr SDK release](https://github.com/zephyrproject-rtos/sdk-ng/releases/tag/v1.0.1) · [QEMU instruction counting](https://www.qemu.org/docs/master/devel/tcg-icount.html)
+
+The test schedules 24 releases per run from a fixed epoch, spaced 10 ticks apart. A job finishes on time if it completes by the next slot. A slot that reaches its deadline before starting is recorded as skipped. The test reads release, start and completion ticks into static storage and writes the trace after the workload. A nominal job performs a 20 µs busy wait. In the fault case, slot 4 performs a 3,500 µs busy wait in guest time. Later releases retain the original phase.
+
+The preemption test uses a semaphore to make a higher-priority thread runnable while a lower-priority thread is executing. The priority-inheritance test makes a high-priority thread wait on a mutex owned by a low-priority thread, then makes a competing medium-priority thread runnable. The expected order is the boosted owner, the mutex waiter, the medium-priority thread, and the owner after its base priority is restored. [Zephyr scheduler](https://docs.zephyrproject.org/latest/kernel/services/scheduling/index.html) · [Zephyr mutex priority inheritance](https://docs.zephyrproject.org/latest/kernel/services/synchronization/mutexes.html)
+
+## Milestone 2 test report
+
+Verified on 1 December 2026 on the Windows 11 Pro i5-14400 host described in [HARDWARE_REQUIREMENTS.md](HARDWARE_REQUIREMENTS.md).
+
+| Check | Observed result |
+| --- | --- |
+| Stock Zephyr build and boot | Printed the v4.4.1 boot banner and `Hello World! qemu_x86_64/atom`. |
+| Nominal 1 ms execution | 24 completed slots, zero late, zero skipped, zero early. Recorded start matched the expected tick for all 24. |
+| Injected overrun | 21 on-time completions, one late completion at slot 4, two skipped slots at 5 and 6, and zero early. Slot 7 started five ticks after its release and finished by its deadline. Slot 8 resumed on the original release grid. |
+| Preemption | Low recorded before the semaphore signal, high ran, and low resumed. Serial event order `1,2,3`. |
+| Priority inheritance | The owner inherited priority 1 from the high-priority waiter and returned to priority 5 after unlock. The medium-priority thread ran after the waiter. Serial event order `4,5,6,7`. |
+| Clean rebuild and repeated boots | Both applications built from scratch. The stock guest booted and the periodic guest passed on five consecutive boots. An independent check of all 240 trace rows confirmed slot indexing, the release grid, deadline classification and the synchronization event order. |
+
+The build output is in `build\lab\logs\clean-build-and-run.log`. The Windows build emits the expected upstream empty-segment warnings when splitting the multiboot image. The stock sample also emits Zephyr's test-only random-generator warning. Separate `dtc` validation was unavailable on this host. Zephyr generated the device tree and both images built and booted. The periodic guest uses a 100 µs trace resolution and QEMU virtual time. It establishes release and scheduler behavior in the emulator. Physical jitter, TSC-deadline delivery, firmware stalls and physical core ownership remain unmeasured.
+
+## Licence evidence
+
+The lab source and scripts are MIT. The runtime uses Apache-2.0 Zephyr and SDK-provided Picolibc, which carries file-level permissive notices. QEMU uses GPLv2 with component-specific terms. The SDK bundles GNU tools with their own notices, and the GCC Runtime Library Exception applies where the licensed runtime files specify it. The setup downloads dependencies separately and preserves their upstream files. [Zephyr terms](https://github.com/zephyrproject-rtos/zephyr/blob/v4.4.1/LICENSE) · [Picolibc notices](https://github.com/picolibc/picolibc/blob/main/COPYING.picolibc) · [QEMU terms](https://github.com/qemu/qemu/blob/master/COPYING) · [GCC runtime exception](https://www.gnu.org/licenses/gcc-exception-3.1.html)
+
+The native CMake tool is BSD-3-Clause, Ninja and west are Apache-2.0, and CPython uses PSF terms with bundled component notices. The portable Python distribution and Python wheels include separate build or packaging notices. 7-Zip is a host extraction tool with its documented LGPL, BSD and unRAR terms. No third-party binary is added to OpenRT64 source. [CMake licensing](https://cmake.org/licensing/) · [Ninja terms](https://github.com/ninja-build/ninja/blob/master/COPYING) · [west terms](https://github.com/zephyrproject-rtos/west/blob/main/LICENSE) · [CPython terms](https://docs.python.org/3.12/license.html) · [Portable Python notices](https://github.com/astral-sh/python-build-standalone/blob/main/LICENSE) · [7-Zip terms](https://www.7-zip.org/license.txt)

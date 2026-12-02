@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef OPENRT64_SOEM_NICDRV_H
+#define OPENRT64_SOEM_NICDRV_H
+
+#include <soem/ec_type.h>
+
+typedef struct {
+	int socket;
+	int ifindex;
+	unsigned int rejected_frames;
+	uint8 lastidx;
+	int txbuflength[EC_MAXBUF];
+	int rxbufstat[EC_MAXBUF];
+	ec_bufT txbuf[EC_MAXBUF];
+	ec_bufT rxbuf[EC_MAXBUF];
+	ec_bufT incoming;
+	struct ecx_redport *redport;
+	ec_bufT txbuf2;
+	int txbuflength2;
+} ecx_portt;
+
+/* SOEM's core declares a redundant mode. This lab opens only a primary NIC. */
+typedef struct ecx_redport ecx_redportt;
+extern const uint16 secMAC[3];
+
+int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary);
+int ecx_closenic(ecx_portt *port);
+void ecx_setbufstat(ecx_portt *port, uint8 idx, int state);
+uint8 ecx_getindex(ecx_portt *port);
+int ecx_outframe_red(ecx_portt *port, uint8 idx);
+int ecx_waitinframe(ecx_portt *port, uint8 idx, int timeout);
+int ecx_srconfirm(ecx_portt *port, uint8 idx, int timeout);
+
+#endif

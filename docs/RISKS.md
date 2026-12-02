@@ -1,0 +1,20 @@
+# OpenRT64 risks
+
+Likelihood is assessed for this host at milestone 1. Impact refers to failure of the intended hard real-time deployment.
+
+| Risk | Likelihood / impact | Evidence or mitigation | Stop condition |
+| --- | --- | --- | --- |
+| Firmware SMI/SMM or other hardware stalls | Unknown / critical | Use approved physical hwlat-style tests plus RT trace under thermal and I/O load. Use firmware documentation or independent evidence where available. | A material stall cannot be bounded for the stated operating envelope. |
+| Consumer hybrid board fails upstream hypervisor assumptions | Medium / high | Audit ACRN board-inspector output, physical APIC IDs, heterogeneous VMX/XSAVE capabilities, frequency policy and timer behavior. Compare Xen if required. | No maintained candidate can boot and enforce static isolation on the available board. |
+| Existing Windows does not behave as a guest | Medium / high | Validate Win11 boot, display, USB, storage, networking, update policy, activation, recovery and vTPM using disposable file-backed disks before evaluating an approved clone. | Required Windows functionality or migration without reinstall is unavailable. |
+| Guest VBS, Secure Boot or driver trust cannot be qualified | Medium / critical | Test physical trust policy, guest trust, nested virtualization and the actual distribution-signed Windows driver packages. Keep the current native boot path usable. | Required security or deployment signing needs an unsupported, paid or unapproved path. |
+| PCIe NIC cannot be safely assigned | Unknown / critical | Review DMAR scopes, ACS and reserved regions, reset, driver and interrupt remapping. Verify Windows keeps a usable network path. | The onboard NIC shares an inseparable critical device group or cannot deliver safe exclusive DMA/interrupt ownership. |
+| Realtek RT driver or physical EtherCAT bus unavailable | Medium / high | Reuse existing open source where licence and timing permit, use real NIC revision tests and synthetic frames in QEMU. | Physical EtherCAT verification stays blocked without a suitable driver and an already-owned bus. |
+| Cache, memory, PCIe or package thermal interference | High / high | Dedicate complete cores, keep housekeeping away from RT siblings, bound workloads and DMA, measure simultaneous worst-case loads. | The qualified interference budget exceeds the target or lacks a defensible upper bound. |
+| Timer exits, IRQ bursts or guest-service dependence | Medium / high | Trace rearm, IRQ path and exits. Use a dedicated timer/interrupt path and operation budgets. | Essential RT operations depend on an unbounded Service VM or Windows response. |
+| Windows peer stalls or corrupts shared-memory state | Medium / high | Validate the ABI, use bounded copies and sequence/epoch checks, and test overflow, stale messages and resets. | RT safety depends on a responsive Windows peer or corrupt input can block a cycle. |
+| Single watchdog shares the same failure domain | Medium / high | Inject missed cycles and stuck cores. Determine whether existing board/slave watchdogs cover shared stalls. | The configured fault and safe-state contract requires independent coverage that the hardware cannot provide. |
+| License or firmware redistribution conflict | Medium / high | Pin every dependency, audit exact notices and firmware terms, and verify SOEM distribution under GPLv3 for the intended integration. | Required redistribution or usage terms conflict with the free/open-source or no-paid-dependency requirement. |
+| Boot, TPM or data access breaks during migration | Medium / critical | Preserve native boot and original disks, use disposable VM files, require explicit approval and verify recovery material before any boot or disk action. | Recovery cannot be independently demonstrated. |
+
+The best-case timer or throughput numbers cannot close these risks. Record the exact target configuration, evidence, open issues and tested recovery procedure before each stage transition. Changes to firmware, hypervisor or microcode invalidate the relevant qualification until rechecked.
