@@ -51,6 +51,29 @@ On 4 December 2026 the Windows named-mapping test replaced a Windows client proc
 
 The Zephyr guest ran both endpoints against the same in-guest region. Five boots of each periodic profile passed all ten cases. The new case verified full request and reply rings, bounded discard, rejection of an old reply after acknowledgment, delivery of a fresh exchange and rejection of epoch wrap. Run the clean periodic builds as shown above. The combined run is in `channel-restart-qemu.log` under the lab logs.
 
+### Windows IVSHMEM driver preflight
+
+A 4 December 2026 offline check found no IVSHMEM files in the stable virtio-win 0.1.302 ISO. A recursive scan visited 532 directories and found the Windows 11 x64 pvpanic and viomem packages as controls. The virtio-win maintainers describe IVSHMEM as an upstream build outside the stable RHEL-based package. [Versioned ISO](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso) · [Upstream packaging discussion](https://github.com/virtio-win/kvm-guest-drivers-windows/issues/217)
+
+| Candidate | Observed result |
+| --- | --- |
+| Looking Glass B7 bundled driver, INF version `100.10.100.10000` | AMD64 driver for PCI `1AF4:1110`. The catalog publisher was Microsoft Windows Hardware Compatibility Publisher. The catalog and its INF and SYS members passed the Windows kernel-policy checks on build 26200. Carry this package forward to the disposable guest test. |
+| Fedora upstream Windows 10 pre-WHQL build 161, INF version `100.76.104.16100` | AMD64 driver for the same PCI ID. The Red Hat catalog and its INF and SYS members passed the same host checks. Acceptance by the target Windows 11 guest security policy remains untested. |
+
+The tested archive SHA-256 values were `c2415a5a0c405f1d6aa936986bdd4b806c50574b4521747e113c3be2be047b1b` for Looking Glass B7 and `e99f15320b5617c64784776ef4803248eefe1607d6e636948df618dee9909dd8` for upstream build 161. The matching PCI ID establishes a candidate device match. ACRN and QEMU expose the shared region through BAR2. Guest binding, driver service startup, cacheability and live cross-VM coherence still require testing. [Looking Glass B7 installer documentation](https://looking-glass.io/docs/B7/install_host/) · [Release archive](https://looking-glass.io/downloads) · [Upstream build 161](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/upstream-virtio/virtio-win10-prewhql-0.1-161.zip) · [QEMU PCI specification](https://www.qemu.org/docs/master/specs/ivshmem-spec.html) · [ACRN IVSHMEM design](https://projectacrn.github.io/2.5/developer-guides/hld/ivshmem-hld.html)
+
+Extract `ivshmem.cat`, `ivshmem.inf` and `ivshmem.sys` from the archive without running the installer. With 7-Zip and the Windows SDK SignTool available, the B7 check is reproducible from the repo root. SignTool 10.0.26100.0 was used for the recorded results.
+
+```powershell
+$driverDir = Join-Path $lab 'looking-glass-b7-ivshmem'
+7z.exe e (Join-Path $lab 'looking-glass-b7/looking-glass-host-setup.exe') "-o$driverDir" ivshmem.cat ivshmem.inf ivshmem.sys
+.\tools\sdk\verify_ivshmem.ps1 -DriverDirectory $driverDir
+```
+
+Pass `-SignTool` with its SDK path when `signtool.exe` is outside PATH. The checker reports the driver version, publisher and file SHA-256 hashes. A modified INF failed catalog membership and a binary with a non-AMD64 PE machine field was rejected. Raw results are in `virtio-win-0.1.302-iso.log` and `ivshmem-preflight-*.log` under the lab logs. [Microsoft catalog verification commands](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/signtool)
+
+The pinned native Windows QEMU 10.0.2 reports `Device 'ivshmem-plain' not found`. The driver preflight used extracted files. Retain the test of live mapping, guest Secure Boot and memory integrity, client restart, and queue backpressure for an IVSHMEM-capable hypervisor with an isolated Windows guest.
+
 ## Emulated Ethernet and upstream SOEM
 
 ```powershell
