@@ -315,8 +315,8 @@ static bool recover_pdo(struct pdo_loop *loop, int budget_us, const char *phase)
 	return recovered;
 }
 
-static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t first_output,
-			     uint8_t resumed_output, bool expect_recovery)
+static bool inhibit_pdo_after_losses(struct pdo_loop *loop, const char *name, uint8_t first_output,
+				     uint8_t resumed_output)
 {
 	const uint8_t last_input = loop->sample.value;
 	for (unsigned int i = 0; i < PDO_LOSS_LIMIT; ++i) {
@@ -331,24 +331,66 @@ static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t fi
 	const unsigned int output = *context.slavelist[1].outputs;
 	printk("SOEM pdo_inhibited case=%s invalid_cycles=%u output=0x%02x fresh=%u\n",
 	       name, loop->invalid_cycles, output, (unsigned int)loop->sample.fresh);
-	if (inhibited_wkc != EC_NOFRAME || output != PDO_SAFE_OUTPUT || loop->sample.fresh) {
+	return inhibited_wkc == EC_NOFRAME && output == PDO_SAFE_OUTPUT &&
+	       !loop->sample.fresh && loop->sample.value == last_input && loop->output_inhibited;
+}
+
+static bool check_pdo_held(struct pdo_loop *loop, uint8_t output, uint8_t last_input)
+{
+	const int wkc = run_pdo_cycle(loop, output, LOSS_TIMEOUT_US);
+	return wkc == EC_NOFRAME && *context.slavelist[1].outputs == PDO_SAFE_OUTPUT &&
+	       loop->output_inhibited && !loop->sample.fresh && loop->sample.value == last_input;
+}
+
+static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t first_output,
+			     uint8_t resumed_output, bool expect_recovery, int budget_us)
+{
+	const uint8_t last_input = loop->sample.value;
+	if (!inhibit_pdo_after_losses(loop, name, first_output, resumed_output)) {
 		return false;
 	}
-	const bool recovered = recover_pdo(loop, REPLY_TIMEOUT_US, NULL);
+	const bool recovered = recover_pdo(loop, budget_us, NULL);
 	if (recovered != expect_recovery || loop->sample.fresh || loop->sample.value != last_input ||
 	    loop->output_inhibited == recovered) {
 		return false;
 	}
 	if (!recovered) {
-		const int held_wkc = run_pdo_cycle(loop, resumed_output, LOSS_TIMEOUT_US);
+		const bool held = check_pdo_held(loop, resumed_output, last_input);
 		const unsigned int held_output = *context.slavelist[1].outputs;
 		printk("SOEM pdo_recovery_blocked output=0x%02x fresh=%u\n", held_output,
 		       (unsigned int)loop->sample.fresh);
-		return held_wkc == EC_NOFRAME && held_output == PDO_SAFE_OUTPUT && !loop->sample.fresh;
+		return held;
 	}
 	const uint8_t resumed_input = resumed_output ^ 0xa5;
 	return check_pdo_cycle(loop, "resumed", resumed_output, PDO_EXPECTED_WKC,
 			       resumed_input, resumed_input);
+}
+
+static bool check_late_pdo_status(struct pdo_loop *loop)
+{
+	const uint8_t resumed = 0x5b;
+	const uint8_t last_input = loop->sample.value;
+	if (!inhibit_pdo_after_losses(loop, "late_al_status", 0x51, resumed)) {
+		return false;
+	}
+	const bool expired = !recover_pdo(loop, PDO_RECOVERY_BUDGET_US, NULL) &&
+			     check_pdo_held(loop, resumed, last_input);
+	printk("SOEM pdo_status_readback_expired held=%u\n", (unsigned int)expired);
+	if (!expired) {
+		return false;
+	}
+
+	const unsigned int before = context.port.rejected_frames;
+	const bool held = !recover_pdo(loop, PDO_RECOVERY_BUDGET_US, NULL) &&
+			  check_pdo_held(loop, resumed, last_input);
+	const unsigned int rejected = context.port.rejected_frames - before;
+	printk("SOEM pdo_status_late_reply held=%u rejected_frames=%u\n",
+	       (unsigned int)held, rejected);
+	const uint8_t expected_input = resumed ^ 0xa5;
+	return held && rejected == 1 && recover_pdo(loop, PDO_RECOVERY_BUDGET_US, NULL) &&
+	       !loop->sample.fresh && loop->sample.value == last_input &&
+	       check_pdo_cycle(loop, "resumed_after_late_status", resumed, PDO_EXPECTED_WKC,
+			       expected_input, expected_input);
 }
 
 enum pdo_slot_action { PDO_EXCHANGED, PDO_EARLY, PDO_SKIPPED, PDO_INHIBITED, PDO_NO_BUDGET };
@@ -560,9 +602,13 @@ static bool check_pdo(void)
 		return normal && loss && partial && recovery && valid_cycles == PDO_REPEATED_CYCLES &&
 		       faults;
 	}
-	const bool watchdog = check_pdo_outage(&loop, "watchdog_loss", 0x31, 0x4b, true);
-	const bool reply_loss = watchdog && check_pdo_outage(&loop, "reply_loss", 0x61, 0x6b, true);
-	const bool blocked = reply_loss && check_pdo_outage(&loop, "prime_loss", 0x71, 0x7b, false);
+	const bool watchdog = check_pdo_outage(&loop, "watchdog_loss", 0x31, 0x4b, true,
+					      REPLY_TIMEOUT_US);
+	const bool reply_loss = watchdog && check_pdo_outage(&loop, "reply_loss", 0x61, 0x6b, true,
+							   PDO_RECOVERY_BUDGET_US);
+	const bool late_status = reply_loss && check_late_pdo_status(&loop);
+	const bool blocked = late_status && check_pdo_outage(&loop, "prime_loss", 0x71, 0x7b, false,
+							    REPLY_TIMEOUT_US);
 	return normal && loss && partial && recovery && valid_cycles == PDO_REPEATED_CYCLES &&
 	       blocked;
 }

@@ -11,8 +11,8 @@ import time
 from pathlib import Path
 
 from control import receive_exact
-from ethercat_slave import (ACK, ALCTL, ALSTAT, AL_SM_WATCHDOG, BWR, BRD, DLALIAS, FPRD, INIT, LRW, OP,
-                            SAFE_OP, SAFE_OUTPUT, TYPE, WATCHDOG_MISSED_OUTPUTS, Datagram,
+from ethercat_slave import (ACK, ALCTL, ALSTAT, AL_SM_WATCHDOG, BWR, BRD, DLALIAS, FPRD, FPWR, INIT, LRW,
+                            OP, SAFE_OP, SAFE_OUTPUT, TYPE, WATCHDOG_MISSED_OUTPUTS, Datagram,
                             SyntheticSlave)
 
 
@@ -89,7 +89,8 @@ def exchange_soem(peer, *, timing=False, fixture_log=None):
             previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=True)
         else:
             previous = exchange_pdo_outage(peer, slave, previous, 0x31, 0x4b, block_outputs=True)
-            previous = exchange_pdo_outage(peer, slave, previous, 0x61, 0x6b)
+            previous = exchange_pdo_outage(peer, slave, previous, 0x61, 0x6b, recovery_fault=retry_al_status)
+            previous = exchange_pdo_outage(peer, slave, previous, 0x51, 0x5b, recovery_fault=late_safe_op_status)
             previous = exchange_pdo_outage(peer, slave, previous, 0x71, None)
         expect_empty_scan(peer, previous)
     finally:
@@ -165,7 +166,58 @@ def exchange_pdo(peer, slave, previous):
     raise RuntimeError(f"PDO exchange stopped after {cycle} cycles.")
 
 
-def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=False):
+def recovery_request(peer, slave, previous, *, state=None):
+    command, register, data = ((FPRD, ALSTAT, bytes(6)) if state is None else
+                               (FPWR, ALCTL, struct.pack("<H", state)))
+    for retries in range(8):
+        frame = receive_frame(peer)
+        if frame == previous:
+            continue
+        request = Datagram.parse(frame)
+        if (request.command, request.position, request.register, request.data) != (
+            command, slave.station, register, data
+        ):
+            raise RuntimeError(f"Unexpected frame while waiting for recovery register 0x{register:04x}: {frame.hex()}.")
+        return request, retries
+    raise RuntimeError(f"No new recovery request for register 0x{register:04x} after retransmissions.")
+
+
+def retry_al_status(peer, slave, previous):
+    request, _ = recovery_request(peer, slave, previous)
+    if receive_frame(peer) != request.frame:
+        raise RuntimeError("Initial recovery AL-status read did not retry after its withheld reply.")
+    send_frame(peer, slave.exchange(request))
+    print(f"SOEM fixture AL-status retry index={request.index} withheld=1 replied=1.", flush=True)
+    return request.frame
+
+
+def late_safe_op_status(peer, slave, previous):
+    initial, _ = recovery_request(peer, slave, previous)
+    send_frame(peer, slave.exchange(initial))
+    safe_op, _ = recovery_request(peer, slave, initial.frame, state=SAFE_OP)
+    send_frame(peer, slave.exchange(safe_op))
+
+    expired, _ = recovery_request(peer, slave, safe_op.frame)
+    if slave.state != SAFE_OP or slave.al_status_code != 0 or slave.output != SAFE_OUTPUT:
+        raise RuntimeError("The fixture must hold clean SAFE-OP while its reply is withheld.")
+    late_reply = slave.exchange(expired)
+    probe, expired_retries = recovery_request(peer, slave, expired.frame)
+    if probe.index == expired.index:
+        raise RuntimeError("The new AL-status read reused the withheld reply's index.")
+
+    # The new read proves that the original transaction has returned to its caller.
+    # Supply only the old reply. Any state write or PDO before the next read fails the fixture.
+    send_frame(peer, late_reply)
+    fresh, probe_retries = recovery_request(peer, slave, probe.frame)
+    if fresh.index in (expired.index, probe.index):
+        raise RuntimeError("The clean AL-status recovery attempt reused a test index.")
+    send_frame(peer, slave.exchange(fresh))
+    print(f"SOEM fixture late SAFE-OP AL-status old_index={expired.index} probe_index={probe.index} "
+          f"fresh_index={fresh.index} expired_retries={expired_retries} probe_retries={probe_retries}.", flush=True)
+    return fresh.frame
+
+
+def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=False, recovery_fault=None):
     missed = range(first, first + 3)
     prime_start = len(missed)
     commands = (*missed, SAFE_OUTPUT, SAFE_OUTPUT)
@@ -218,6 +270,8 @@ def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=
             state = (SAFE_OP, AL_SM_WATCHDOG) if block_outputs else (OP, 0)
             if (slave.state, slave.al_status_code) != state:
                 raise RuntimeError("The slave reported the wrong state after sustained PDO loss.")
+            if recovery_fault is not None:
+                previous = recovery_fault(peer, slave, previous)
         if cycle == len(commands):
             if resumed is None:
                 print("SOEM fixture verified SAFE-OP with safe outputs after failed priming.", flush=True)

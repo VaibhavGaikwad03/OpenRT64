@@ -123,6 +123,23 @@ On 3 December 2026, `--target soem --clean --repeat 10` passed all ten boots and
 
 The fixture uses blocked PDO opportunities as a deterministic watchdog trigger. The guest executes back-to-back exchanges with an 80 ms timeout in the outage tests. Physical watchdog duration, safe output levels, cable loss, mailbox protocols, distributed clocks, redundant links, the Realtek NIC and physical slaves remain open. Matching headers after index reuse still allow indistinguishable stale replies.
 
+### Missing and late AL-status replies during recovery
+
+```powershell
+& $py .\tools\qemu\run.py --target soem --clean --repeat 10
+```
+
+The loopback fixture drives the faults by observing EtherCAT requests. The guest uses its existing 20 ms recovery budget and a 6 ms cap for an individual AL-status read. Both cases start with three invalid PDO cycles and verify that an active output request gets blocked while the application sample remains stale.
+
+| Case | Fixture action | Observed result across ten boots |
+| --- | --- | --- |
+| First AL-status reply withheld | Answer the first retransmission of the initial read at its original index. | Recovery confirmed SAFE-OP and OP after zero-output priming in 4.258–6.445 ms. |
+| SAFE-OP readback expires | Acknowledge the requested transition to SAFE-OP and hold the valid AL-status reply through the read and its retransmissions. | Recovery returned with output inhibited after 6.579–8.405 ms. The modeled slave was already holding safe output in SAFE-OP. |
+| Late reply arrives during a new read | Once a new recovery attempt sends its initial AL-status read, send the original SAFE-OP reply at its expired index. Withhold a reply for the new index. | The guest counted exactly one rejected frame and remained inhibited after 6.162–8.220 ms. The fixture saw only AL-status reads in that attempt. |
+| Fresh recovery | Answer the following AL-status read at its new index and serve the full recovery sequence. | Recovery completed in 1.423–2.276 ms. The guest sent zero in OP before resuming application output with a fresh WKC 3 sample. |
+
+An independent audit verified all ten fixture sequences against the guest boot logs. The log is `soem-al-status-recovery.log`, with individual guest logs named `soem-zephyr-01.log` through `soem-zephyr-10.log`. The timing guest captured all three regression boots, and the raw Ethernet regression passed. Their logs are `soem-al-status-timing-regression.log` and `soem-al-status-ethernet-regression.log`. The replay checks a retired index before reuse. Replies with identical checked fields after index reuse remain ambiguous.
+
 ### Scheduled PDO exchange at 1 ms
 
 ```powershell
