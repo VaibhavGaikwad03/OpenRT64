@@ -74,6 +74,16 @@ Pass `-SignTool` with its SDK path when `signtool.exe` is outside PATH. The chec
 
 The pinned native Windows QEMU 10.0.2 reports `Device 'ivshmem-plain' not found`. The driver preflight used extracted files. Retain the test of live mapping, guest Secure Boot and memory integrity, client restart, and queue backpressure for an IVSHMEM-capable hypervisor with an isolated Windows guest.
 
+### Live IVSHMEM mapping with a Linux peer
+
+The Zephyr control guest has an IVSHMEM build that uses the pinned Zephyr PCI driver to map BAR2. It runs the same clock-rate and release-count commands as the COM2 build. Each poll processes at most one request or retains one pending reply when the reply ring is full. The SDK rejects that pending reply if the client epoch changes. The 1 ms diagnostic timer runs independently of the client's progress. [Zephyr IVSHMEM driver interface](https://docs.zephyrproject.org/latest/services/virtualization/ivshmem.html)
+
+On 4 December 2026, Windows QEMU 11.1.0 hosted a disposable Alpine 3.24.4 VM. Inside Alpine, Linux QEMU 11.0.5 presented a 4 KiB `ivshmem-plain` BAR to the Zephyr guest. The Linux C client exchanged frames through a shared mapping of the same backing file. Both QEMU instances used TCG.
+
+The no-device control reported IVSHMEM unavailable. All five boots in the clean-build run filled all eight request slots and all eight reply slots with one reply pending. An extra request was rejected while the request ring was full. On each boot a new Linux process opened the same mapping as epoch 2, completed 256 ordered clock-rate queries, and observed the guest release counter increase during a 150 ms peer pause. The clean Windows COM2 build also passed its split-frame, invalid-frame and silence checks. The clean-run logs are `ivshmem-live/alpine-ivshmem.log` and `logs/ivshmem-serial-regression.log` under the Windows lab directory. [Build and run the live lab](QEMU_LAB.md#live-ivshmem-control-lab)
+
+The observed coherence covers Linux userspace and the Zephyr guest through QEMU BAR2. Binding the signed driver in a Windows 11 guest, verifying cache settings there, and repeating the exchange with the Windows client remain open. This lab uses guest timer counts for progress and leaves real-time latency qualification open.
+
 ## Emulated Ethernet and upstream SOEM
 
 ```powershell

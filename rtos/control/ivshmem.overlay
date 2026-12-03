@@ -1,0 +1,9 @@
+/* SPDX-License-Identifier: MIT */
+/ {
+	ivshmem {
+		compatible = "qemu,ivshmem";
+		vendor-id = <0x1af4>;
+		device-id = <0x1110>;
+		status = "okay";
+	};
+};

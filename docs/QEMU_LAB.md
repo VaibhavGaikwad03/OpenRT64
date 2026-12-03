@@ -15,6 +15,24 @@ The default run includes the stock sample, 1 ms and 100 µs guests, control and 
 
 Add `--soem-host-trace` to a SOEM timing run to collect Windows thread-cycle samples and loopback packet timestamps in separate JSON files. Use `tools/qemu/correlate_pdo.py` with the matching `-host` serial logs to compare the clocks and summarize stalls. [Host trace and analysis](COMPONENT_LAB.md#correlating-guest-stalls-with-windows-thread-progress)
 
+## Live IVSHMEM control lab
+
+The launcher uses the normal Zephyr SDK and a separate Windows QEMU build with user networking. It boots Alpine 3.24.4 in RAM, installs QEMU and the C compiler inside Alpine, then runs the IVSHMEM-enabled Zephyr guest under Linux QEMU. The Windows QEMU 11.1.0 build used for UEFI preflight has the required network backend. The SDK's bundled Windows QEMU 10.0.2 lacks that backend. [Windows QEMU build and prior preflight](WINDOWS_HOSTED_LAB.md#xen-uefi-and-tpm-preflight-on-the-second-workstation)
+
+Place the Alpine ISO and its `boot/vmlinuz-virt` and `boot/initramfs-virt` files in the same media directory. The launcher verifies the pinned ISO SHA-256. If those files are already staged for the UEFI lab, reuse that directory. [Alpine 3.24.4 virtual image](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-virt-3.24.4-x86_64.iso)
+
+```powershell
+$media = Join-Path $lab 'alpine-ivshmem-media'
+New-Item -ItemType Directory -Path $media -Force | Out-Null
+$iso = Join-Path $media 'alpine-virt-3.24.4-x86_64.iso'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-virt-3.24.4-x86_64.iso' -OutFile $iso
+7z.exe x $iso "-o$media" boot/vmlinuz-virt boot/initramfs-virt
+$windowsQemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+& (Join-Path $lab 'venv\Scripts\python.exe') .\tools\qemu\ivshmem.py $media --windows-qemu $windowsQemu --clean --repeat 5
+```
+
+The launcher stages the SDK, peer and guest images on a read-only disk image. Alpine uses its RAM filesystem for the test backing files. The combined console log is `ivshmem-live/alpine-ivshmem.log` under the selected lab directory.
+
 ## Configuration and test method
 
 | Component | Pinned configuration |
