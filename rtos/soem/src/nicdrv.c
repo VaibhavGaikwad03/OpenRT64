@@ -10,6 +10,7 @@
 #include <zephyr/net/socket.h>
 #pragma GCC diagnostic pop
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/fdtable.h>
 
 enum { MIN_FRAME_BYTES = 60 };
 
@@ -53,6 +54,7 @@ int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
 	port->lastidx = 0;
 	port->rejected_frames = 0;
 	port->wrong_register_frames = 0;
+	port->pdo_timing = NULL;
 	memset(port->rxbufstat, EC_BUF_EMPTY, sizeof(port->rxbufstat));
 	for (size_t idx = 0; idx < EC_MAXBUF; ++idx) {
 		uint8_t *frame = port->txbuf[idx];
@@ -92,8 +94,15 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 	const size_t wire_bytes = MAX(length, MIN_FRAME_BYTES);
 	memset(frame + length, 0, wire_bytes - length);
 	const struct sockaddr_ll link = packet_address(port->ifindex);
+	struct pdo_nic_timing *timing = OPENRT64_SOEM_TIMING ? port->pdo_timing : NULL;
+	if (timing) {
+		timing->send_start_cycles = k_cycle_get_64();
+	}
 	const ssize_t sent = zsock_sendto(port->socket, frame, wire_bytes, ZSOCK_MSG_DONTWAIT,
 					 (const struct sockaddr *)&link, sizeof(link));
+	if (timing) {
+		timing->send_end_cycles = k_cycle_get_64();
+	}
 	if (sent != (ssize_t)wire_bytes) {
 		return -1;
 	}
@@ -138,20 +147,31 @@ static int match_frame(ecx_portt *port, uint8 idx, ssize_t received)
 
 static int64_t uptime_us(void)
 {
-	return k_ticks_to_us_floor64(k_uptime_ticks());
+	return k_cyc_to_us_floor64(k_cycle_get_64());
 }
 
 static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline)
 {
-	struct zsock_pollfd ready = { .fd = port->socket, .events = ZSOCK_POLLIN };
+	struct pdo_nic_timing *timing = OPENRT64_SOEM_TIMING ? port->pdo_timing : NULL;
 	for (int64_t remaining = deadline - uptime_us(); remaining > 0;
 	     remaining = deadline - uptime_us()) {
-		const int polled = zsock_poll(&ready, 1, (remaining + 999) / 1000);
-		if (polled == 0) {
-			continue;
-		}
-		if (polled < 0 || !(ready.revents & ZSOCK_POLLIN) || uptime_us() >= deadline) {
-			break;
+		/* Avoid a tick-aligned sleep inside the scheduled PDO receive budget. */
+		const bool short_wait = OPENRT64_SOEM_TIMING && remaining < USEC_PER_MSEC;
+		if (!short_wait) {
+			const struct timespec wait = {
+				.tv_sec = remaining / USEC_PER_SEC,
+				.tv_nsec = (remaining % USEC_PER_SEC) * NSEC_PER_USEC,
+			};
+			struct zvfs_fd_set ready;
+			ZVFS_FD_ZERO(&ready);
+			ZVFS_FD_SET(port->socket, &ready);
+			const int polled = zvfs_select(port->socket + 1, &ready, NULL, NULL, &wait, NULL);
+			if (polled == 0) {
+				continue;
+			}
+			if (polled < 0 || !ZVFS_FD_ISSET(port->socket, &ready) || uptime_us() >= deadline) {
+				break;
+			}
 		}
 		const ssize_t received = zsock_recv(port->socket, port->incoming,
 						   sizeof(port->incoming), ZSOCK_MSG_DONTWAIT);
@@ -159,10 +179,20 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline)
 			break;
 		}
 		if (received < 0) {
+			if (short_wait) {
+				k_busy_wait(10);
+			}
 			continue;
+		}
+		const int64_t received_cycles = k_cycle_get_64();
+		if ((int64_t)k_cyc_to_us_floor64(received_cycles) >= deadline) {
+			break;
 		}
 		const int wkc = match_frame(port, idx, received);
 		if (wkc >= 0) {
+			if (timing) {
+				timing->receive_cycles = received_cycles;
+			}
 			return wkc;
 		}
 		++port->rejected_frames;

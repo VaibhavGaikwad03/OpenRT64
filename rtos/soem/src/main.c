@@ -15,7 +15,20 @@ enum {
 	PDO_SAFE_INPUT = 0xa5,
 	PDO_PRIME_ATTEMPTS = 2,
 	AL_SM_WATCHDOG = 0x001b,
+	PDO_PERIOD_US = 1000,
+	PDO_PERIOD_TICKS = CONFIG_SYS_CLOCK_TICKS_PER_SEC * PDO_PERIOD_US / USEC_PER_SEC,
+	PDO_JITTER_LIMIT_NS = 10000,
+	PDO_WAIT_GUARD_US = 2 * USEC_PER_SEC / CONFIG_SYS_CLOCK_TICKS_PER_SEC,
+	PDO_RECOVERY_BUDGET_US = 20000,
+	PDO_TIMING_SLOTS = 64,
+	PDO_OVERRUN_SLOT = 8,
+	PDO_OVERRUN_US = 2000,
 };
+
+BUILD_ASSERT(!OPENRT64_SOEM_TIMING ||
+	     (IS_ENABLED(CONFIG_HPET_TIMER) && IS_ENABLED(CONFIG_TICKLESS_KERNEL) &&
+	      IS_ENABLED(CONFIG_TIMEOUT_64BIT) &&
+	      (CONFIG_SYS_CLOCK_TICKS_PER_SEC * PDO_PERIOD_US) % USEC_PER_SEC == 0));
 
 static ecx_contextt context;
 /* The only mapped peer is the fixture with one byte in each direction. */
@@ -32,8 +45,20 @@ struct pdo_loop {
 	bool output_inhibited;
 };
 
+struct pdo_recovery {
+	uint16_t initial_state;
+	uint16_t status_code;
+	int status_wkc;
+	bool safe_op;
+	unsigned int attempts;
+	int prime_wkc[PDO_PRIME_ATTEMPTS];
+	bool op;
+	int safe_output_wkc;
+	struct pdo_sample safe_input;
+};
+
 static bool check_read(const char *name, int timeout_us, int expected_wkc, uint16 expected_status,
-		       unsigned int expected_rejections)
+		       int expected_rejections)
 {
 	uint16 status = UNTOUCHED;
 	const unsigned int before = context.port.rejected_frames;
@@ -44,7 +69,8 @@ static bool check_read(const char *name, int timeout_us, int expected_wkc, uint1
 	status = etohs(status);
 	printk("SOEM %s working_counter=%d al_status=0x%04x elapsed_us=%llu rejected_frames=%u\n",
 	       name, wkc, (unsigned int)status, (unsigned long long)elapsed_us, rejected);
-	return wkc == expected_wkc && status == expected_status && rejected == expected_rejections &&
+	return wkc == expected_wkc && status == expected_status &&
+	       (expected_rejections < 0 || rejected == (unsigned int)expected_rejections) &&
 	       (wkc >= 0 || elapsed_us >= (uint64_t)timeout_us);
 }
 
@@ -120,18 +146,26 @@ static int exchange_pdo(struct pdo_sample *sample, uint8_t output, int timeout_u
 	return wkc;
 }
 
-static int run_pdo_cycle(struct pdo_loop *loop, uint8_t output, int timeout_us)
+static void record_pdo_sample(struct pdo_loop *loop, const struct pdo_sample *sample)
 {
-	if (loop->output_inhibited) {
-		return EC_NOFRAME;
-	}
-	const int wkc = exchange_pdo(&loop->sample, output, timeout_us);
-	if (loop->sample.fresh) {
+	loop->sample.fresh = sample->fresh;
+	if (sample->fresh) {
+		loop->sample.value = sample->value;
 		loop->invalid_cycles = 0;
 	} else if (++loop->invalid_cycles == PDO_LOSS_LIMIT) {
 		loop->output_inhibited = true;
 		*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
 	}
+}
+
+static int run_pdo_cycle(struct pdo_loop *loop, uint8_t output, int timeout_us)
+{
+	if (loop->output_inhibited) {
+		return EC_NOFRAME;
+	}
+	struct pdo_sample sample = { 0 };
+	const int wkc = exchange_pdo(&sample, output, timeout_us);
+	record_pdo_sample(loop, &sample);
 	return wkc;
 }
 
@@ -153,16 +187,45 @@ static bool check_pdo_cycle(struct pdo_loop *loop, const char *name, uint8_t out
 	       (wkc != EC_NOFRAME || elapsed_us >= (uint64_t)timeout_us);
 }
 
-static bool recover_pdo(struct pdo_loop *loop)
+static int64_t monotonic_us(void)
 {
-	const ec_slavet *slave = &context.slavelist[1];
+	return k_cyc_to_us_floor64(k_cycle_get_64());
+}
+
+static int recovery_wait_us(int64_t deadline, int cap_us)
+{
+	/* Leave room for the kernel's timeout tick alignment. */
+	return CLAMP(deadline - monotonic_us() - PDO_WAIT_GUARD_US, 0, cap_us);
+}
+
+static int read_recovery_status(int64_t deadline, ec_alstatust *status)
+{
+	const uint16_t address = context.slavelist[1].configadr;
+	const int wait_us = recovery_wait_us(deadline, EC_TIMEOUTRET3);
+	return wait_us == 0 ? EC_NOFRAME :
+		ecx_FPRD(&context.port, address, ECT_REG_ALSTAT, sizeof(*status), status, wait_us);
+}
+
+static bool request_recovery_state(int64_t deadline, uint16_t request, uint16_t expected)
+{
+	const uint16_t address = context.slavelist[1].configadr;
+	const int wait_us = recovery_wait_us(deadline, EC_TIMEOUTRET3);
 	ec_alstatust status = { 0 };
-	const int wkc = ecx_FPRD(&context.port, slave->configadr, ECT_REG_ALSTAT,
-				 sizeof(status), &status, REPLY_TIMEOUT_US);
+	return wait_us > 0 &&
+	       ecx_FPWRw(&context.port, address, ECT_REG_ALCTL, htoes(request), wait_us) == 1 &&
+	       read_recovery_status(deadline, &status) == 1 &&
+	       etohs(status.alstatus) == expected && etohs(status.alstatuscode) == 0;
+}
+
+static bool perform_pdo_recovery(int64_t deadline, struct pdo_recovery *trace)
+{
+	ec_alstatust status = { 0 };
+	const int wkc = read_recovery_status(deadline, &status);
 	const uint16_t state = etohs(status.alstatus);
 	const uint16_t code = etohs(status.alstatuscode);
-	printk("SOEM pdo_outage_state working_counter=%d al_status=0x%04x al_status_code=0x%04x\n",
-	       wkc, (unsigned int)state, (unsigned int)code);
+	trace->status_wkc = wkc;
+	trace->initial_state = state;
+	trace->status_code = code;
 
 	uint16_t request;
 	if (wkc == 1 && state == (EC_STATE_SAFE_OP | EC_STATE_ERROR) && code == AL_SM_WATCHDOG) {
@@ -173,35 +236,65 @@ static bool recover_pdo(struct pdo_loop *loop)
 	} else {
 		return false;
 	}
-	if (!request_slave_state("fallback_safe_op", request, EC_STATE_SAFE_OP)) {
+	trace->safe_op = request_recovery_state(deadline, request, EC_STATE_SAFE_OP);
+	if (!trace->safe_op) {
 		return false;
 	}
 
-	/* Keep recovery traffic separate from the application sample until OP is verified. */
-	struct pdo_sample probe = { 0 };
-	for (unsigned int attempt = 1; attempt <= PDO_PRIME_ATTEMPTS; ++attempt) {
-		const int prime_wkc = exchange_pdo(&probe, PDO_SAFE_OUTPUT, LOSS_TIMEOUT_US);
-		printk("SOEM pdo_reprime attempt=%u working_counter=%d fresh=%u\n",
-		       attempt, prime_wkc, (unsigned int)probe.fresh);
+	for (unsigned int i = 0; i < PDO_PRIME_ATTEMPTS; ++i) {
+		const int wait_us = recovery_wait_us(deadline, EC_TIMEOUTRET3);
+		if (wait_us == 0) {
+			return false;
+		}
+		struct pdo_sample probe = { 0 };
+		trace->prime_wkc[i] = exchange_pdo(&probe, PDO_SAFE_OUTPUT, wait_us);
+		++trace->attempts;
 		if (probe.fresh && probe.value == PDO_SAFE_INPUT) {
 			break;
 		}
-		if (attempt == PDO_PRIME_ATTEMPTS) {
+		if (i + 1 == PDO_PRIME_ATTEMPTS) {
 			return false;
 		}
 	}
-	if (!request_slave_state("reentered_op", EC_STATE_OPERATIONAL, EC_STATE_OPERATIONAL)) {
+	trace->op = request_recovery_state(deadline, EC_STATE_OPERATIONAL, EC_STATE_OPERATIONAL);
+	const int wait_us = recovery_wait_us(deadline, EC_TIMEOUTRET3);
+	if (!trace->op || wait_us == 0) {
 		return false;
 	}
-	const int op_wkc = exchange_pdo(&probe, PDO_SAFE_OUTPUT, LOSS_TIMEOUT_US);
-	printk("SOEM pdo_safe_output_in_op working_counter=%d output=0x00 input=0x%02x fresh=%u\n",
-	       op_wkc, (unsigned int)probe.value, (unsigned int)probe.fresh);
-	if (!probe.fresh || probe.value != PDO_SAFE_INPUT) {
-		return false;
+	trace->safe_output_wkc = exchange_pdo(&trace->safe_input, PDO_SAFE_OUTPUT, wait_us);
+	return trace->safe_input.fresh && trace->safe_input.value == PDO_SAFE_INPUT;
+}
+
+static bool recover_pdo(struct pdo_loop *loop, int budget_us)
+{
+	struct pdo_recovery trace = { .safe_output_wkc = EC_NOFRAME };
+	const int64_t start = monotonic_us();
+	const bool verified = perform_pdo_recovery(start + budget_us, &trace);
+	const int64_t elapsed = monotonic_us() - start;
+	const bool recovered = verified && elapsed <= budget_us;
+
+	printk("SOEM pdo_outage_state working_counter=%d al_status=0x%04x al_status_code=0x%04x\n",
+	       trace.status_wkc, (unsigned int)trace.initial_state, (unsigned int)trace.status_code);
+	if (trace.safe_op) {
+		printk("SOEM fallback_safe_op state=0x04 al_status=0x0004 al_status_code=0x0000\n");
 	}
-	loop->invalid_cycles = 0;
-	loop->output_inhibited = false;
-	return true;
+	for (unsigned int i = 0; i < trace.attempts; ++i) {
+		printk("SOEM pdo_reprime attempt=%u working_counter=%d fresh=%u\n", i + 1,
+		       trace.prime_wkc[i], trace.prime_wkc[i] == PDO_EXPECTED_WKC);
+	}
+	if (trace.op) {
+		printk("SOEM reentered_op state=0x08 al_status=0x0008 al_status_code=0x0000\n");
+		printk("SOEM pdo_safe_output_in_op working_counter=%d output=0x00 input=0x%02x fresh=%u\n",
+		       trace.safe_output_wkc, (unsigned int)trace.safe_input.value,
+		       (unsigned int)trace.safe_input.fresh);
+	}
+	printk("SOEM pdo_recovery_budget elapsed_us=%lld budget_us=%d recovered=%u\n",
+	       (long long)elapsed, budget_us, (unsigned int)recovered);
+	if (recovered) {
+		loop->invalid_cycles = 0;
+		loop->output_inhibited = false;
+	}
+	return recovered;
 }
 
 static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t first_output,
@@ -223,7 +316,7 @@ static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t fi
 	if (inhibited_wkc != EC_NOFRAME || output != PDO_SAFE_OUTPUT || loop->sample.fresh) {
 		return false;
 	}
-	const bool recovered = recover_pdo(loop);
+	const bool recovered = recover_pdo(loop, REPLY_TIMEOUT_US);
 	if (recovered != expect_recovery || loop->sample.fresh || loop->sample.value != last_input ||
 	    loop->output_inhibited == recovered) {
 		return false;
@@ -238,6 +331,168 @@ static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t fi
 	const uint8_t resumed_input = resumed_output ^ 0xa5;
 	return check_pdo_cycle(loop, "resumed", resumed_output, PDO_EXPECTED_WKC,
 			       resumed_input, resumed_input);
+}
+
+enum pdo_slot_action { PDO_EXCHANGED, PDO_EARLY, PDO_SKIPPED, PDO_INHIBITED, PDO_NO_BUDGET };
+
+struct pdo_slot {
+	int64_t release_cycles;
+	int64_t wait_enter_cycles;
+	int64_t last_early_cycles;
+	int64_t start_cycles;
+	int64_t finish_cycles;
+	struct pdo_nic_timing nic;
+	enum pdo_slot_action action;
+	int wkc;
+	bool fresh;
+	bool bad_payload;
+};
+
+static struct pdo_slot pdo_slots[PDO_TIMING_SLOTS];
+
+static int64_t cycle_error_ns(int64_t cycles)
+{
+	const int64_t nanoseconds = k_cyc_to_ns_floor64(cycles < 0 ? -cycles : cycles);
+	return cycles < 0 ? -nanoseconds : nanoseconds;
+}
+
+static void measure_pdo_slot(struct pdo_loop *loop, struct pdo_slot *sample, int64_t deadline,
+			    uint8_t output, bool overrun)
+{
+	struct pdo_sample probe = { 0 };
+	const int64_t available = k_cyc_to_us_floor64(deadline - sample->start_cycles);
+	if (loop->output_inhibited) {
+		sample->action = PDO_INHIBITED;
+		return;
+	}
+	if (available <= PDO_WAIT_GUARD_US) {
+		sample->action = PDO_NO_BUDGET;
+	} else {
+		context.port.pdo_timing = &sample->nic;
+		sample->wkc = exchange_pdo(&probe, output, available - PDO_WAIT_GUARD_US);
+		context.port.pdo_timing = NULL;
+		if (overrun) {
+			k_busy_wait(PDO_OVERRUN_US);
+		}
+	}
+	sample->bad_payload = probe.fresh && probe.value != (output ^ 0xa5);
+	sample->finish_cycles = k_cycle_get_64();
+	probe.fresh &= !sample->bad_payload && sample->finish_cycles <= deadline;
+	sample->fresh = probe.fresh;
+	record_pdo_sample(loop, &probe);
+}
+
+static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
+{
+	const char *name = inject_faults ? "fault" : "nominal";
+	const uint8_t first_output = inject_faults ? 0x80 : 0x20;
+	const int64_t cycles_per_tick = sys_clock_hw_cycles_per_sec() / CONFIG_SYS_CLOCK_TICKS_PER_SEC;
+	const int64_t period_cycles = PDO_PERIOD_TICKS * cycles_per_tick;
+	const int64_t epoch = k_uptime_ticks() + 2 * PDO_PERIOD_TICKS;
+
+	/* Like the periodic lab, keep the release grid fixed and never replay expired slots. */
+	for (unsigned int i = 0; i < PDO_TIMING_SLOTS; ++i) {
+		const int64_t release_tick = epoch + i * PDO_PERIOD_TICKS;
+		const int64_t release_cycles = release_tick * cycles_per_tick;
+		const int64_t wait_enter_cycles = k_cycle_get_64();
+		int64_t last_early_cycles = 0;
+		int64_t start_cycles = wait_enter_cycles;
+		if (OPENRT64_SOEM_SPIN_RELEASE) {
+			/* This lab probe keeps the vCPU awake between releases. */
+			while (start_cycles < release_cycles) {
+				last_early_cycles = start_cycles;
+				arch_nop();
+				start_cycles = k_cycle_get_64();
+			}
+		} else {
+			if (k_uptime_ticks() < release_tick) {
+				k_sleep(K_TIMEOUT_ABS_TICKS(release_tick));
+			}
+			start_cycles = k_cycle_get_64();
+		}
+		struct pdo_slot *entry = &pdo_slots[i];
+		*entry = (struct pdo_slot) {
+			.release_cycles = release_cycles,
+			.wait_enter_cycles = wait_enter_cycles,
+			.last_early_cycles = last_early_cycles,
+			.start_cycles = start_cycles,
+			.wkc = EC_NOFRAME,
+		};
+		const int64_t deadline = entry->release_cycles + period_cycles;
+		if (entry->start_cycles >= deadline || entry->start_cycles < entry->release_cycles) {
+			entry->action = entry->start_cycles >= deadline ? PDO_SKIPPED : PDO_EARLY;
+			if (!loop->output_inhibited) {
+				record_pdo_sample(loop, &(struct pdo_sample){ 0 });
+			}
+			continue;
+		}
+		measure_pdo_slot(loop, entry, deadline, first_output + i,
+				 inject_faults && i == PDO_OVERRUN_SLOT);
+	}
+
+	/* Retain control-plane work outside the measured 1 ms release grid. */
+	loop->output_inhibited = true;
+	loop->sample.fresh = false;
+	*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
+	const bool recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US);
+
+	const char *actions[] = { "exchange", "early", "skipped", "inhibited", "no_budget" };
+	unsigned int fresh = 0, late = 0, skipped = 0, early = 0, inhibited = 0, bad_payload = 0;
+	unsigned int no_frame = 0, wrong_wkc = 0, no_budget = 0;
+	int64_t max_release_error = 0;
+	for (unsigned int i = 0; i < PDO_TIMING_SLOTS; ++i) {
+		const struct pdo_slot *entry = &pdo_slots[i];
+		const int64_t start_error = cycle_error_ns(entry->start_cycles - entry->release_cycles);
+		const int64_t response = entry->finish_cycles == 0 ? -1 :
+			cycle_error_ns(entry->finish_cycles - entry->release_cycles);
+		const bool expired = entry->finish_cycles > entry->release_cycles + period_cycles;
+		printk("PDO TRACE %s slot=%u release_cycles=%lld start_error_ns=%lld response_ns=%lld "
+		       "action=%s wkc=%d fresh=%u late=%u bad_payload=%u\n",
+		       name, i, (long long)entry->release_cycles, (long long)start_error,
+		       (long long)response, actions[entry->action], entry->wkc,
+		       (unsigned int)entry->fresh, (unsigned int)expired,
+		       (unsigned int)entry->bad_payload);
+		const struct pdo_nic_timing *nic = &entry->nic;
+		printk("PDO STAGES %s slot=%u wait_enter_error_ns=%lld poll_gap_ns=%lld "
+		       "prepare_ns=%lld send_ns=%lld receive_ns=%lld finish_ns=%lld\n",
+		       name, i,
+		       (long long)cycle_error_ns(entry->wait_enter_cycles - entry->release_cycles),
+		       (long long)(entry->last_early_cycles ?
+			cycle_error_ns(entry->start_cycles - entry->last_early_cycles) : -1),
+		       (long long)(nic->send_start_cycles ?
+			cycle_error_ns(nic->send_start_cycles - entry->start_cycles) : -1),
+		       (long long)(nic->send_end_cycles ?
+			cycle_error_ns(nic->send_end_cycles - nic->send_start_cycles) : -1),
+		       (long long)(nic->receive_cycles ?
+			cycle_error_ns(nic->receive_cycles - nic->send_end_cycles) : -1),
+		       (long long)(nic->receive_cycles ?
+			cycle_error_ns(entry->finish_cycles - nic->receive_cycles) : -1));
+		fresh += entry->fresh;
+		late += expired;
+		skipped += entry->action == PDO_SKIPPED;
+		early += entry->action == PDO_EARLY;
+		inhibited += entry->action == PDO_INHIBITED;
+		no_budget += entry->action == PDO_NO_BUDGET;
+		no_frame += entry->action == PDO_EXCHANGED && entry->wkc == EC_NOFRAME;
+		wrong_wkc += entry->action == PDO_EXCHANGED && entry->wkc >= 0 &&
+			     entry->wkc != PDO_EXPECTED_WKC;
+		bad_payload += entry->bad_payload;
+		if (entry->action != PDO_SKIPPED) {
+			max_release_error = MAX(max_release_error, start_error < 0 ? -start_error : start_error);
+		}
+	}
+	const bool met = fresh == PDO_TIMING_SLOTS && late == 0 && skipped == 0 && early == 0 &&
+			 max_release_error < PDO_JITTER_LIMIT_NS;
+	const bool overrun_injected = inject_faults &&
+		pdo_slots[PDO_OVERRUN_SLOT].action == PDO_EXCHANGED;
+	printk("PDO TIMING %s wait=%s slots=%u fresh=%u late=%u skipped=%u early=%u inhibited=%u "
+	       "no_budget=%u no_frame=%u wrong_wkc=%u overrun_injected=%u "
+	       "max_release_error_ns=%lld goal=%s\n",
+	       name, OPENRT64_SOEM_SPIN_RELEASE ? "spin" : "sleep", PDO_TIMING_SLOTS,
+	       fresh, late, skipped, early, inhibited, no_budget, no_frame, wrong_wkc,
+	       (unsigned int)overrun_injected,
+	       (long long)max_release_error, met ? "MET" : "MISSED");
+	return recovered && bad_payload == 0;
 }
 
 static bool check_pdo(void)
@@ -281,6 +536,12 @@ static bool check_pdo(void)
 		}
 	}
 	printk("SOEM pdo_repeated passing=%u total=%u\n", valid_cycles, PDO_REPEATED_CYCLES);
+	if (OPENRT64_SOEM_TIMING) {
+		const bool nominal = measure_pdo_phase(&loop, false);
+		const bool faults = nominal && measure_pdo_phase(&loop, true);
+		return normal && loss && partial && recovery && valid_cycles == PDO_REPEATED_CYCLES &&
+		       faults;
+	}
 	const bool watchdog = check_pdo_outage(&loop, "watchdog_loss", 0x31, 0x4b, true);
 	const bool reply_loss = watchdog && check_pdo_outage(&loop, "reply_loss", 0x61, 0x6b, true);
 	const bool blocked = reply_loss && check_pdo_outage(&loop, "prime_loss", 0x71, 0x7b, false);
@@ -309,7 +570,8 @@ static bool test_soem(void)
 	/* QEMU 10.0.2's e1000 holds RX for 1 s after enabling receive. */
 	k_msleep(1100);
 	const bool valid = check_read("valid", REPLY_TIMEOUT_US, 1, 0x0002, 0);
-	const bool silent = check_read("silent", LOSS_TIMEOUT_US, EC_NOFRAME, UNTOUCHED, 0);
+	/* A retry of the readiness read may leave a duplicate reply in flight. */
+	const bool silent = check_read("silent", LOSS_TIMEOUT_US, EC_NOFRAME, UNTOUCHED, -1);
 	const bool stale = check_read("stale", LOSS_TIMEOUT_US, EC_NOFRAME, UNTOUCHED, 2);
 	const bool recovery = check_read("recovery", REPLY_TIMEOUT_US, 2, 0x0004, 0);
 	const bool discovered = check_discovery();
@@ -325,7 +587,11 @@ static bool test_soem(void)
 int main(void)
 {
 	const bool passed = test_soem();
-	printk("OPENRT64 SOEM %s\n", passed ? "PASS" : "FAIL");
+	if (OPENRT64_SOEM_TIMING) {
+		printk("OPENRT64 SOEM TIMING %s\n", passed ? "CAPTURED" : "INVALID");
+	} else {
+		printk("OPENRT64 SOEM %s\n", passed ? "PASS" : "FAIL");
+	}
 	sys_out32(passed ? 0x20 : 0x21, 0xf4);
 	return 0;
 }

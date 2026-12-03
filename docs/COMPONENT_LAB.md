@@ -119,8 +119,60 @@ The guest inhibits application PDO output after three consecutive invalid cycles
 
 In the two recovery cases, the first zero-output prime returns WKC 2 and the second returns WKC 3. The guest confirms OP, completes one zero-output cycle in OP and then resumes application commands. The application sample stays stale until the first successful application exchange in OP. [EtherCAT state-machine sequence](https://www.ethercat.org/download/documents/EtherCAT_Device_Protocol_Poster.pdf) · [Pinned SOEM watchdog status code](https://github.com/OpenEtherCATsociety/SOEM/blob/304d1c05eab77dc0d426f1a5cf09c8cc7dc03713/src/ec_print.c#L116)
 
-On 3 December 2026, `--target soem --clean --repeat 10` passed all ten boots and all 30 outage cases. Each boot also passed the earlier PDO tests and the final silent rescan. The standalone raw Ethernet regression passed. The lab's `logs` directory contains `soem-pdo-outage-validation.log`, `soem-zephyr-01.log` through `soem-zephyr-10.log` and `raw-ethernet-outage-regression.log`.
+On 3 December 2026, `--target soem --clean --repeat 10` passed all ten boots and all 30 outage cases. Each boot also passed the earlier PDO tests and the final silent rescan. The standalone raw Ethernet regression passed. The lab's `logs` directory contains `soem-pdo-outage-validation.log`, `soem-pdo-outage/soem-zephyr-01.log` through `soem-pdo-outage/soem-zephyr-10.log` and `raw-ethernet-outage-regression.log`.
 
-The fixture uses blocked PDO opportunities as a deterministic watchdog trigger. The guest executes back-to-back exchanges with an 80 ms timeout in the outage tests. Physical watchdog duration, safe output levels, cable loss, scheduled 1 ms PDO timing, mailbox protocols, distributed clocks, redundant links, the Realtek NIC and physical slaves remain open. Matching headers after index reuse still allow indistinguishable stale replies.
+The fixture uses blocked PDO opportunities as a deterministic watchdog trigger. The guest executes back-to-back exchanges with an 80 ms timeout in the outage tests. Physical watchdog duration, safe output levels, cable loss, mailbox protocols, distributed clocks, redundant links, the Realtek NIC and physical slaves remain open. Matching headers after index reuse still allow indistinguishable stale replies.
+
+### Scheduled PDO exchange at 1 ms
+
+```powershell
+& $py .\tools\qemu\run.py --target soem-timing --clean --repeat 5
+& $py .\tools\qemu\run.py --target soem-timing --soem-sleep-release --clean --repeat 5
+```
+
+The timing guest uses the same absolute release formula as the periodic lab. Each phase has 64 releases spaced by ten Zephyr ticks. It records actual start and exchange completion with the guest HPET, skips slots whose deadline has already passed and withholds input from late or invalid exchanges. The receive path uses nonblocking socket reads for submillisecond waits. The application reserves 200 µs of the slot when setting the receive budget. Both builds use normal QEMU virtual time and the same Windows loopback peer. Only the release wait differs. The default keeps the QEMU vCPU awake on the HPET until release. The comparison uses Zephyr absolute tick sleeps. [Zephyr kernel timing](https://docs.zephyrproject.org/latest/kernel/services/timing/clocks.html)
+
+The fault phase offers a WKC 2 reply at slot 4, withholds the reply for slot 6 and adds 2 ms of guest work at slot 8 if the guest executes that slot. The fixture logs which network faults it could inject. An expired or inhibited slot can prevent injection. State checking and zero-output SAFE-OP recovery run outside the timed windows with their own 20 ms overall budget and a 6 ms cap per operation. The trace is printed after all timing and recovery measurements in the phase. The guest emits `OPENRT64 SOEM TIMING CAPTURED` when it captured the trace and verified the protocol and recovery sequence. The `PDO TIMING` lines report the timing aim. `goal=MET` requires fresh input in every slot, zero late or skipped cycles and maximum absolute release error below 10 µs.
+
+On 3 December 2026, the Windows 11 and QEMU TCG lab captured five boots with each release method. An independent audit checked all 1,280 slot records against their release grid and summaries.
+
+| Release method and phase | Fresh exchanges per 64-slot boot | Late completions across five boots | Skipped slots across five boots | Largest absolute release error per boot |
+| --- | ---: | ---: | ---: | ---: |
+| HPET busy wait, nominal | 64 | 0 | 0 | 15.0–151.0 µs |
+| HPET busy wait, fault | 60 | 5 | 5 | 327.7–477.8 µs |
+| Zephyr absolute sleep, nominal | 1–25 | 1 | 103 | 733.2–982.3 µs |
+| Zephyr absolute sleep, fault | 1–5 | 3 | 103 | 707.3–968.3 µs |
+
+In the busy-wait fault runs, all five boots observed the injected WKC 2 and lost reply, rejected the late result at slot 8, skipped the expired slot 9 and returned to the original grid. On absolute sleep, earlier scheduling misses sometimes prevented the targeted injections. All 20 recovery sequences completed in 1.363–2.765 ms of guest time. The nominal timing goal was missed on every boot. The SOEM functional suite passed three further boots and the standalone raw Ethernet test passed.
+
+Two earlier capture attempts failed their preflight because the fixture answered the first AL-status read only once and ignored retransmissions. The fixture now replies to a repeated readiness request. The failed attempts are recorded in `soem-timing-spin-readiness-failure.log` and `soem-timing-sleep-readiness-failure.log`. The initial five-boot results are in `soem-timing-spin-validation.log`, `soem-timing-sleep-validation.log`, `soem-timing-functional-regression.log` and `raw-ethernet-timing-regression.log` under the lab's `logs` directory. The busy-wait probe keeps one vCPU active during its measured windows. These results describe emulator and host behavior. Qualification of physical release jitter and EtherCAT bus latency remains open.
+
+#### Timing stages under Windows CPU load
+
+```powershell
+& $py .\tools\qemu\run.py --target soem-timing --clean --repeat 5
+& $py .\tools\qemu\run.py --target soem-timing --soem-load-workers 3 --repeat 5
+& $py .\tools\qemu\run.py --target soem-timing --soem-load-workers 6 --repeat 5
+```
+
+Each load profile starts ordinary Windows processes that repeatedly run PBKDF2-SHA256 while each guest runs. Workers start after compilation and stop after each boot, with a 60 second lifetime limit. Each process can occupy one logical CPU. The baseline uses no added workload, and the loaded runs use the same guest binary and QEMU configuration. Loaded serial logs include the worker count in the filename. The runner attempts every requested boot and reports a failing exit status when any capture is invalid.
+
+The guest's `PDO STAGES` trace measures entry to the release wait, the HPET polling gap that straddles a busy-wait release, preparation before `sendto`, time in `sendto`, time from its return to the socket read of the matching reply, and time from that read to slot completion. A duration of `-1` indicates an unobserved boundary. The poll gap can distinguish a late entry into the wait from a gap between consecutive guest clock reads. It cannot identify which guest or host activity delayed those reads. The fixture reports its own receive-to-send time using the Windows performance counter. That time excludes the path before the fixture reads the complete request and after its send returns. The guest HPET and Windows counter are analyzed within their respective clock domains.
+
+On 3 December 2026 the Windows lab exposed three physical cores and six logical CPUs on the i7-13650HX. The audit checked 1,536 slot records from the 12 complete instrumented boots. It verified the fixed release grid, deadline and WKC checks, and that the measured stages summed to the slot duration whenever a reply was accepted.
+
+| CPU workers | Valid captures | Fresh nominal slots in valid captures | Nominal slots skipped | Worst nominal start error, including skips | Nominal boots meeting both timing goals |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 5/5 | 320/320 | 0 | 0.233 ms | 1 |
+| 3 | 4/5 | 206/256 | 7 | 6.844 ms | 1 |
+| 6 | 3/5 | 102/192 | 52 | 28.516 ms | 0 |
+
+In the baseline, all 22 nominal release errors of at least 10 µs crossed the release between two HPET reads. With six workers, 55 of 56 such slots reached the wait after their release. The longest cascade started with an on-time release and a 50.4 µs `sendto` call. The fixture handled that request in 30.8 µs after reading it. The guest finished the slot after 29.515 ms without accepting a matching reply, and the next release was already 28.516 ms late. At six workers, the 95th-percentile nominal send and matching-receive durations were 90.6 µs and 186.9 µs where observed, and the fixture took 45.5 µs at the 95th percentile to handle a request. Those distributions exclude unobserved stages, including skipped and inhibited work. The timeline locates where the outliers surfaced. A host scheduling trace would be needed to identify descheduling of the QEMU or fixture threads.
+
+The three-worker run had one timeout before the first EtherCAT result. Two six-worker boots failed fault-phase recovery when no initial AL-status reply was matched. The guest kept outputs locally inhibited and could not verify the remote state in those runs. The 24 recoveries in complete runs took 1.222–2.922 ms. The aggregate logs are `soem-timing-stages-baseline.log`, `soem-timing-stages-load3.log` and `soem-timing-stages-load6.log`. The individual serial logs include the invalid boots. A preliminary six-worker run stopped at its first invalid boot and is archived under `logs/soem-timing-initial-load6`.
+
+The functional SOEM suite passed three clean-build boots and the standalone raw Ethernet check passed. Both instrumented tick-sleep boots captured valid traces and missed the timing goals. The same trace audit passed for their 256 slot records. These runs are recorded in `soem-timing-stages-functional.log`, `raw-ethernet-timing-stages.log` and `soem-timing-stages-sleep.log`.
+
+The NIC port rejects mismatched EtherCAT length, index, command and address, among other header checks. SOEM cycles through 16 indexes. After reuse, a delayed reply that also matches the new request's checked fields can pass that filter. The fixture's changing output and expected input pattern detect some stale replies, including a mismatched input with a valid WKC. A reply that is identical in all observable fields remains ambiguous. This lab therefore has no general replay guarantee after index reuse. Physical qualification needs an explicit response-lifetime bound or a supported application-level validity check.
 
 The lab links SOEM under its GPLv3 option and keeps the dependency outside the original OpenRT64 source. Before distributing the linked firmware, review the corresponding source and notice requirements for the entire build. [Pinned SOEM licence](https://github.com/OpenEtherCATsociety/SOEM/blob/304d1c05eab77dc0d426f1a5cf09c8cc7dc03713/LICENSE.md)

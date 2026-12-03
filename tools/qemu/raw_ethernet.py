@@ -4,9 +4,10 @@
 import socket
 import struct
 import subprocess
+import time
 
 from control import receive_exact
-from ethercat_slave import (ACK, ALCTL, AL_SM_WATCHDOG, BWR, BRD, DLALIAS, INIT, LRW, OP,
+from ethercat_slave import (ACK, ALCTL, ALSTAT, AL_SM_WATCHDOG, BWR, BRD, DLALIAS, FPRD, INIT, LRW, OP,
                             SAFE_OP, SAFE_OUTPUT, TYPE, WATCHDOG_MISSED_OUTPUTS, Datagram,
                             SyntheticSlave)
 
@@ -44,10 +45,15 @@ def exchange_raw(peer):
     send_frame(peer, reply)
 
 
-def next_transaction(peer, previous, used_indices):
+def next_transaction(peer, previous, used_indices, retry_reply=None):
+    last_reply = time.monotonic()
     while True:
         request = receive_request(peer)
         if request == previous:
+            now = time.monotonic()
+            if retry_reply is not None and now - last_reply >= 0.010:
+                send_frame(peer, retry_reply)
+                last_reply = now
             continue  # SOEM retransmits the same datagram until its timeout.
         if request[17] in used_indices:
             raise RuntimeError(f"Unexpected reuse of EtherCAT index {request[17]}.")
@@ -55,12 +61,12 @@ def next_transaction(peer, previous, used_indices):
         return request
 
 
-def exchange_soem(peer):
+def exchange_soem(peer, *, timing=False):
     first = receive_request(peer)
     used_indices = {first[17]}
     reply = status_reply(first, 2, 1)
     send_frame(peer, reply)
-    silent = next_transaction(peer, first, used_indices)
+    silent = next_transaction(peer, first, used_indices, retry_reply=reply)
     stale = next_transaction(peer, silent, used_indices)
     send_frame(peer, reply)
     # This frame has the active index but declares the wrong EtherCAT length.
@@ -72,10 +78,17 @@ def exchange_soem(peer):
     slave = SyntheticSlave()
     previous = exchange_discovery(peer, slave, recovery)
     previous = exchange_pdo(peer, slave, previous)
-    previous = exchange_pdo_outage(peer, slave, previous, 0x31, 0x4b, block_outputs=True)
-    previous = exchange_pdo_outage(peer, slave, previous, 0x61, 0x6b)
-    previous = exchange_pdo_outage(peer, slave, previous, 0x71, None)
+    fixture_trace = []
+    if timing:
+        previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=False)
+        previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=True)
+    else:
+        previous = exchange_pdo_outage(peer, slave, previous, 0x31, 0x4b, block_outputs=True)
+        previous = exchange_pdo_outage(peer, slave, previous, 0x61, 0x6b)
+        previous = exchange_pdo_outage(peer, slave, previous, 0x71, None)
     expect_empty_scan(peer, previous)
+    for phase, slot, turnaround_ns in fixture_trace:
+        print(f"PDO FIXTURE {phase} slot={slot} turnaround_ns={turnaround_ns}")
 
 
 def exchange_discovery(peer, slave, previous):
@@ -203,6 +216,59 @@ def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=
                 print(f"SOEM fixture verified PDO recovery after {case}.", flush=True)
             return previous
     raise RuntimeError(f"PDO outage exchange stopped after {cycle} cycles.")
+
+
+def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
+    first = 0x80 if inject_faults else 0x20
+    phase = "fault" if inject_faults else "nominal"
+    previous_slot = -1
+    exchanges = dropped = low_wkc = 0
+    recovering = False
+    safe_prime = False
+    for _ in range(128):
+        frame = receive_frame(peer)
+        received_ns = time.perf_counter_ns()
+        if frame == previous:
+            continue
+        previous = frame
+        request = Datagram.parse(frame)
+        if request.command != LRW:
+            if not recovering and (request.command, request.register) != (FPRD, ALSTAT):
+                raise RuntimeError(f"Unexpected control request during the {phase} PDO phase.")
+            recovering = True
+            send_frame(peer, slave.exchange(request))
+            continue
+
+        data = slave.process_data(request)
+        if recovering:
+            if data[0] != SAFE_OUTPUT or slave.output != SAFE_OUTPUT:
+                raise RuntimeError("Scheduled PDO recovery sent an active output.")
+            if slave.state == SAFE_OP:
+                safe_prime = True
+            elif not safe_prime:
+                raise RuntimeError("Scheduled PDO recovery entered OP without priming.")
+            send_frame(peer, request.reply(data, 3))
+            if slave.state == OP:
+                print(f"SOEM fixture timing {phase} exchanges={exchanges} dropped={dropped} "
+                      f"low_wkc={low_wkc} safe_recovery=1.", flush=True)
+                return previous
+            continue
+
+        slot = data[0] - first
+        if not previous_slot < slot < 64:
+            raise RuntimeError(f"Duplicate, unordered or invalid PDO slot {slot} in {phase}.")
+        previous_slot = slot
+        exchanges += 1
+        if inject_faults and slot == 6:
+            dropped += 1
+            continue
+        if inject_faults and slot == 4:
+            low_wkc += 1
+            send_frame(peer, request.reply(bytes((data[0], 0xe1)), 2))
+        else:
+            send_frame(peer, request.reply(data, 3))
+        fixture_trace.append((phase, slot, time.perf_counter_ns() - received_ns))
+    raise RuntimeError(f"Scheduled PDO phase {phase} did not complete.")
 
 
 def expect_empty_scan(peer, previous):

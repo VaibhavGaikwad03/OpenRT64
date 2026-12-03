@@ -2,13 +2,21 @@
 #ifndef OPENRT64_SOEM_NICDRV_H
 #define OPENRT64_SOEM_NICDRV_H
 
+#include <stdint.h>
 #include <soem/ec_type.h>
+
+struct pdo_nic_timing {
+	int64_t send_start_cycles;
+	int64_t send_end_cycles;
+	int64_t receive_cycles;
+};
 
 typedef struct {
 	int socket;
 	int ifindex;
 	unsigned int rejected_frames;
 	unsigned int wrong_register_frames;
+	struct pdo_nic_timing *pdo_timing;
 	uint8 lastidx;
 	int txbuflength[EC_MAXBUF];
 	int rxbufstat[EC_MAXBUF];

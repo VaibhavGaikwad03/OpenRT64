@@ -11,7 +11,7 @@ $lab = if ($env:OPENRT64_LAB_DIR) { $env:OPENRT64_LAB_DIR } else { '.\build\lab'
 & (Join-Path $lab 'venv\Scripts\python.exe') .\tools\qemu\run.py --clean --repeat 5
 ```
 
-The default run includes the stock sample, 1 ms and 100 µs guests, control and raw Ethernet. Use `--target smoke` or `--target periodic` to reproduce the original tests. The GPLv3 SOEM loopback guest runs separately with `--target soem`. Serial logs are saved under `logs` in the selected lab directory. The periodic guests report each case and exit using QEMU's debug-exit device. The current runner requires nine pass markers and the correct exit code. [Component tests](COMPONENT_LAB.md)
+The default run includes the stock sample, 1 ms and 100 µs guests, control and raw Ethernet. Use `--target smoke` or `--target periodic` to reproduce the original tests. The GPLv3 SOEM loopback guest runs separately with `--target soem`. Use `--target soem-timing` to capture scheduled PDO exchanges. Add `--soem-sleep-release` to compare Zephyr tick sleeps with HPET busy waiting or `--soem-load-workers N` to start N CPU-bound Windows processes during each timing boot. Serial logs are saved under `logs` in the selected lab directory. The periodic guests report each case and exit using QEMU's debug-exit device. The runner requires nine pass markers and the correct exit code for each periodic guest. [Scheduled PDO tests](COMPONENT_LAB.md#scheduled-pdo-exchange-at-1-ms)
 
 ## Configuration and test method
 

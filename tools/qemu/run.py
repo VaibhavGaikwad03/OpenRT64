@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 import argparse
+from contextlib import contextmanager, ExitStack
+from functools import partial
 import os
 from pathlib import Path
 import shutil
@@ -134,15 +136,55 @@ def run_guest(images, log, smoke):
     print(f"Saved serial log to {log}", flush=True)
 
 
+def stop_worker(worker):
+    if worker.poll() is None:
+        worker.terminate()
+    worker.wait()
+
+
+@contextmanager
+def cpu_load(workers):
+    # Give every worker a lifetime limit even if the runner is interrupted.
+    workload = (
+        "from hashlib import pbkdf2_hmac\n"
+        "from time import monotonic\n"
+        "deadline = monotonic() + 60\n"
+        "while monotonic() < deadline:\n"
+        "    pbkdf2_hmac('sha256', b'openrt64', b'lab workload', 50000)\n"
+    )
+    # Launch the worker itself so Windows cleanup does not target a venv launcher.
+    python = Path(sys.base_prefix) / "python.exe"
+    with ExitStack() as cleanup:
+        processes = []
+        for _ in range(workers):
+            worker = subprocess.Popen([python, "-c", workload])
+            cleanup.callback(stop_worker, worker)
+            processes.append(worker)
+        yield
+        if any(worker.poll() is not None for worker in processes):
+            raise RuntimeError("A CPU load worker exited before the timing boot finished.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target",
-                        choices=("all", "smoke", "periodic", "fast", "control", "ethernet", "soem"),
+                        choices=("all", "smoke", "periodic", "fast", "control", "ethernet", "soem", "soem-timing"),
                         default="all", help="select a guest (the GPLv3 SOEM lab is opt-in)")
     parser.add_argument("--clean", action="store_true", help="configure and compile selected guests from scratch")
     parser.add_argument("--repeat", type=int, choices=range(1, 21), default=1, metavar="1..20",
                         help="number of periodic or SOEM guest boots")
+    parser.add_argument("--soem-sleep-release", action="store_true",
+                        help="compare tick-sleep releases in the SOEM timing guest")
+    max_workers = os.cpu_count() or 1
+    parser.add_argument("--soem-load-workers", type=int, default=0, metavar="N",
+                        help=f"CPU load workers per SOEM timing boot (0 to {max_workers})")
     args = parser.parse_args()
+    if args.soem_sleep_release and args.target != "soem-timing":
+        parser.error("--soem-sleep-release requires --target soem-timing")
+    if not 0 <= args.soem_load_workers <= max_workers:
+        parser.error(f"--soem-load-workers must be between 0 and {max_workers}")
+    if args.soem_load_workers and args.target != "soem-timing":
+        parser.error("--soem-load-workers requires --target soem-timing")
     if " " in str(LAB):
         parser.error("Set OPENRT64_LAB_DIR to a lab directory without spaces and run setup.ps1 there. "
                      "The pinned Zephyr compiler flags use unquoted paths inside the lab.")
@@ -171,13 +213,35 @@ def main():
         images = build(ROOT / "rtos" / "raw_ethernet", LAB / "raw-ethernet", args.clean)
         run_ethernet(guest_command(images, "1"), logs / "raw-ethernet.log", QEMU_PASS_STATUS,
                      exchange_raw, "OPENRT64 RAW ETHERNET PASS")
-    if args.target == "soem":
-        images = build(ROOT / "rtos" / "soem", LAB / "soem-zephyr", args.clean,
-                       ("-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}"),
+    if args.target in ("soem", "soem-timing"):
+        timing = args.target == "soem-timing"
+        name = args.target if timing else "soem-zephyr"
+        if args.soem_sleep_release:
+            name += "-sleep"
+        images = build(ROOT / "rtos" / "soem", LAB / name, args.clean,
+                       ("-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
+                        f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
+                        f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}"),
                        conf="../raw_ethernet/prj.conf")
+        log_name = f"{name}-load{args.soem_load_workers}" if args.soem_load_workers else name
+        if timing:
+            print(f"SOEM timing load_workers={args.soem_load_workers} logical_cpus={max_workers}",
+                  flush=True)
+        failed = 0
         for index in range(1, args.repeat + 1):
-            run_ethernet(guest_command(images, "1"), logs / f"soem-zephyr-{index:02}.log",
-                         QEMU_PASS_STATUS, exchange_soem, "OPENRT64 SOEM PASS")
+            marker = "OPENRT64 SOEM TIMING CAPTURED" if timing else "OPENRT64 SOEM PASS"
+            log = logs / f"{log_name}-{index:02}.log"
+            try:
+                with cpu_load(args.soem_load_workers):
+                    run_ethernet(guest_command(images, "1"), log, QEMU_PASS_STATUS,
+                                 partial(exchange_soem, timing=timing), marker)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                if not timing:
+                    raise
+                failed += 1
+                print(f"SOEM timing boot {index} failed ({error}). Guest log: {log}", flush=True)
+        if failed:
+            raise RuntimeError(f"SOEM timing captured {args.repeat - failed}/{args.repeat} boots.")
 
 
 if __name__ == "__main__":

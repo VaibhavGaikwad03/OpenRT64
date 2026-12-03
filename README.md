@@ -47,7 +47,7 @@ $lab = if ($env:OPENRT64_LAB_DIR) { $env:OPENRT64_LAB_DIR } else { '.\build\lab'
 & (Join-Path $lab 'venv\Scripts\python.exe') .\tools\qemu\run.py
 ```
 
-The runner builds and boots Zephyr's stock sample, both periodic profiles, a diagnostic control guest and a raw Ethernet guest. Use `--clean --repeat 5` for a clean build and five boots of each periodic profile. Use `--target soem --clean --repeat 5` for the separate GPLv3 SOEM guest. The control and Ethernet fixtures use loopback only. [QEMU lab](docs/QEMU_LAB.md) · [Component tests](docs/COMPONENT_LAB.md)
+The runner builds and boots Zephyr's stock sample, both periodic profiles, a diagnostic control guest and a raw Ethernet guest. Use `--clean --repeat 5` for a clean build and five boots of each periodic profile. The GPLv3 SOEM guests run separately with `--target soem` for functional tests or `--target soem-timing` for a 1 ms PDO trace. The control and Ethernet fixtures use loopback only. [QEMU lab](docs/QEMU_LAB.md) · [Component tests](docs/COMPONENT_LAB.md)
 
 ## Documentation
 
