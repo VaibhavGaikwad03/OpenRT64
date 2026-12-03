@@ -8,7 +8,7 @@ if(NOT CONFIG_BOARD_QEMU_X86_64 OR CONFIG_QEMU_UEFI_BOOT)
 endif()
 
 target_sources(app PRIVATE src/main.c src/services_test.c ../src/watchdog.c
-  ../../sdk/src/ring.c ../../sdk/src/wire.c)
+  ../../sdk/src/channel.c ../../sdk/src/ring.c ../../sdk/src/wire.c)
 target_include_directories(app PRIVATE ../include ../../sdk/include)
 target_compile_options(app PRIVATE -Wall -Wextra -Werror)
 set(OPENRT64_PERIOD_US 1000 CACHE STRING "Periodic test release interval in microseconds")

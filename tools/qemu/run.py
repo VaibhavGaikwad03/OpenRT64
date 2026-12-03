@@ -25,7 +25,7 @@ SOEM_REVISION = "304d1c05eab77dc0d426f1a5cf09c8cc7dc03713"
 QEMU_PASS_STATUS = (0x20 << 1) | 1
 TEST_NAMES = (
     "periodic_nominal", "periodic_overrun", "preemption", "priority_inheritance",
-    "interrupt_event", "fixed_memory", "bounded_queue", "shared_ring", "watchdog",
+    "interrupt_event", "fixed_memory", "bounded_queue", "shared_ring", "channel_restart", "watchdog",
 )
 
 

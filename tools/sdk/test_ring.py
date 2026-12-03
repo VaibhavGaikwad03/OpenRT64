@@ -1,10 +1,12 @@
-"""Verify C SDK frame ordering between two Windows processes with a named mapping."""
+"""Verify C SDK frame ordering and client restart using Windows named mappings."""
 # SPDX-License-Identifier: MIT
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import mmap
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
@@ -18,6 +20,13 @@ DLL = BUILD / "openrt64-sdk.dll"
 CAPACITY = 8
 COUNT = 10000
 FRAME = struct.Struct("<4sBBHII")
+CHANNEL_BYTES = 640
+EXCHANGES = 256
+OK, FULL, EMPTY, _, RESETTING = range(5)
+
+
+class ChannelClient(ctypes.Structure):
+    _fields_ = [("epoch", ctypes.c_uint32), ("ready", ctypes.c_bool)]
 
 
 def load_sdk():
@@ -27,6 +36,15 @@ def load_sdk():
     for function in (library.openrt64_ring_push, library.openrt64_ring_pop):
         function.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         function.restype = ctypes.c_int
+    library.openrt64_channel_init.argtypes = [ctypes.c_void_p]
+    library.openrt64_channel_init.restype = None
+    library.openrt64_channel_connect.argtypes = [ctypes.c_void_p, ctypes.POINTER(ChannelClient)]
+    for function in (library.openrt64_channel_send, library.openrt64_channel_receive):
+        function.argtypes = [ctypes.c_void_p, ctypes.POINTER(ChannelClient), ctypes.c_void_p]
+    library.openrt64_channel_poll.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+    ]
+    library.openrt64_channel_reply.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
     return library
 
 
@@ -34,13 +52,13 @@ def payload(index):
     return FRAME.pack(b"OR64", 1, 2, 0, index, index ^ 0x88776655)
 
 
-def retry(function, ring, frame, busy_code, deadline):
+def retry(function, *arguments, busy_codes, deadline):
     while True:
-        result = function(ring, frame)
-        if result == 0:
+        result = function(*arguments)
+        if result == OK:
             return
-        if result != busy_code or time.monotonic() > deadline:
-            raise RuntimeError(f"Shared ring operation failed with result {result}.")
+        if result not in busy_codes or time.monotonic() > deadline:
+            raise RuntimeError(f"{function.__name__} failed with result {result}.")
         time.sleep(0.0001)
 
 
@@ -51,9 +69,104 @@ def consume(tag):
         out = ctypes.create_string_buffer(FRAME.size)
         deadline = time.monotonic() + 15
         for index in range(COUNT):
-            retry(library.openrt64_ring_pop, ring, out, 2, deadline)
+            retry(library.openrt64_ring_pop, ring, out, busy_codes=(EMPTY,), deadline=deadline)
             if out.raw != payload(index):
                 raise RuntimeError(f"Value out of order or corrupted at message {index}.")
+
+
+def channel_client(tag, port):
+    library = load_sdk()
+    client = ChannelClient()
+    deadline = time.monotonic() + 15
+    with mmap.mmap(-1, CHANNEL_BYTES, tagname=tag) as view:
+        channel = ctypes.addressof(ctypes.c_char.from_buffer(view))
+        if library.openrt64_channel_connect(channel, ctypes.byref(client)) != OK:
+            raise RuntimeError("The Windows client could not start a new channel epoch.")
+
+        if port == 0:
+            # Leave one in-flight request and a full request queue for the restart.
+            for index in range(CAPACITY + 2):
+                retry(library.openrt64_channel_send, channel, ctypes.byref(client), payload(index),
+                      busy_codes=(FULL, RESETTING), deadline=deadline)
+            return
+
+        out = ctypes.create_string_buffer(FRAME.size)
+        if (library.openrt64_channel_send(channel, ctypes.byref(client), payload(1000)) != RESETTING
+                or library.openrt64_channel_receive(channel, ctypes.byref(client), out) != RESETTING):
+            raise RuntimeError("The replacement client could access the queues before acknowledgment.")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as ready:
+            ready.sendall(b"R")
+
+        for index in range(1000, 1000 + EXCHANGES):
+            retry(library.openrt64_channel_send, channel, ctypes.byref(client), payload(index),
+                  busy_codes=(FULL, RESETTING), deadline=deadline)
+            retry(library.openrt64_channel_receive, channel, ctypes.byref(client), out,
+                  busy_codes=(EMPTY,), deadline=deadline)
+            if out.raw != payload(index):
+                raise RuntimeError(f"Stale or corrupted channel reply for message {index}.")
+
+
+@contextmanager
+def run_channel_client(tag, port):
+    with subprocess.Popen([sys.executable, __file__, "--channel", tag, str(port)]) as process:
+        try:
+            yield
+            if process.wait(timeout=15) != 0:
+                raise RuntimeError("The Windows channel client failed.")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def verify_channel(library):
+    tag = f"Local\\OpenRT64-channel-{uuid.uuid4()}"
+    out = ctypes.create_string_buffer(FRAME.size)
+    epoch = ctypes.c_uint32()
+    with mmap.mmap(-1, CHANNEL_BYTES, tagname=tag) as view:
+        channel = ctypes.addressof(ctypes.c_char.from_buffer(view))
+        library.openrt64_channel_init(channel)
+        with run_channel_client(tag, 0):
+            deadline = time.monotonic() + 15
+            retry(library.openrt64_channel_poll, channel, out, ctypes.byref(epoch),
+                  busy_codes=(EMPTY, RESETTING), deadline=deadline)
+            if epoch.value != 1 or out.raw != payload(0):
+                raise RuntimeError("The original client's first request was corrupted.")
+            if library.openrt64_channel_reply(channel, epoch.value, out) != OK:
+                raise RuntimeError("The original client's reply could not be queued.")
+            retry(library.openrt64_channel_poll, channel, out, ctypes.byref(epoch),
+                  busy_codes=(EMPTY,), deadline=deadline)
+            if epoch.value != 1 or out.raw != payload(1):
+                raise RuntimeError("The original client's in-flight request was corrupted.")
+            previous_epoch, previous_reply = epoch.value, out.raw
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(15)
+            with run_channel_client(tag, listener.getsockname()[1]):
+                ready, _ = listener.accept()
+                with ready:
+                    ready.settimeout(5)
+                    if ready.recv(1) != b"R":
+                        raise RuntimeError("The replacement did not request a new epoch.")
+                for _ in range(CAPACITY + 1):  # One discard per poll, then acknowledgment.
+                    if library.openrt64_channel_poll(channel, out, ctypes.byref(epoch)) != RESETTING:
+                        raise RuntimeError("The server dispatched a request queued before restart.")
+                if library.openrt64_channel_reply(channel, previous_epoch, previous_reply) != RESETTING:
+                    raise RuntimeError("The server published an old in-flight reply after reset.")
+
+                deadline = time.monotonic() + 15
+                for index in range(1000, 1000 + EXCHANGES):
+                    retry(library.openrt64_channel_poll, channel, out, ctypes.byref(epoch),
+                          busy_codes=(EMPTY,), deadline=deadline)
+                    if epoch.value != 2 or out.raw != payload(index):
+                        raise RuntimeError(f"Stale or corrupted channel request for message {index}.")
+                    if library.openrt64_channel_reply(channel, epoch.value, out) != OK:
+                        raise RuntimeError(f"Could not reply to channel request {index}.")
+
+    print(f"Windows channel restart PASS, {CAPACITY} stale requests, one queued reply and one "
+          f"in-flight reply discarded, {EXCHANGES} ordered new exchanges.", flush=True)
 
 
 def verify():
@@ -62,6 +175,7 @@ def verify():
     import_lib = BUILD / "libopenrt64-sdk.dll.a"
     subprocess.run(["gcc.exe", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-shared",
                     "-I", sdk / "include", sdk / "src" / "wire.c", sdk / "src" / "ring.c",
+                    sdk / "src" / "channel.c",
                     f"-Wl,--out-implib,{import_lib}", "-o", DLL], check=True)
     cpp_test = BUILD / "cpp-smoke.exe"
     subprocess.run(["g++.exe", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", sdk / "include",
@@ -82,7 +196,8 @@ def verify():
             try:
                 deadline = time.monotonic() + 15
                 for index in range(CAPACITY, COUNT):
-                    retry(library.openrt64_ring_push, ring, payload(index), 1, deadline)
+                    retry(library.openrt64_ring_push, ring, payload(index),
+                          busy_codes=(FULL,), deadline=deadline)
                 if process.wait(timeout=15) != 0:
                     raise RuntimeError("The Windows consumer failed.")
             finally:
@@ -93,14 +208,22 @@ def verify():
         if library.openrt64_ring_pop(ring, out) != 2:
             raise RuntimeError("The Windows consumer left frames unread.")
 
-    print(f"Windows shared ring PASS, {COUNT} ordered frames and full/empty handling.")
+    print(f"Windows shared ring PASS, {COUNT} ordered frames and full/empty handling.", flush=True)
+    verify_channel(library)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--child", help=argparse.SUPPRESS)
+    peer = parser.add_mutually_exclusive_group()
+    peer.add_argument("--child", help=argparse.SUPPRESS)
+    peer.add_argument("--channel", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
-        consume(args.child) if args.child else verify()
+        if args.channel:
+            channel_client(args.channel[0], int(args.channel[1]))
+        elif args.child:
+            consume(args.child)
+        else:
+            verify()
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

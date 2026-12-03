@@ -42,6 +42,7 @@ bool interrupt_event_test(void);
 bool fixed_memory_test(void);
 bool queue_test(void);
 bool shared_ring_test(void);
+bool channel_restart_test(void);
 bool watchdog_test(void);
 
 static bool periodic_test(bool inject_overrun)
@@ -273,6 +274,7 @@ int main(void)
 	passed = report("fixed_memory", fixed_memory_test()) && passed;
 	passed = report("bounded_queue", queue_test()) && passed;
 	passed = report("shared_ring", shared_ring_test()) && passed;
+	passed = report("channel_restart", channel_restart_test()) && passed;
 	passed = report("watchdog", watchdog_test()) && passed;
 	printk("OPENRT64 RESULT %s\n", passed ? "PASS" : "FAIL");
 

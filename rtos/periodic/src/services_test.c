@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include <errno.h>
-#include <openrt64/ring.h>
+#include <openrt64/channel.h>
 #include <openrt64/watchdog.h>
+#include <string.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
 
@@ -132,6 +133,66 @@ bool shared_ring_test(void)
 	printk("RING empty=%d full=%d wrapped=%d bounded_invalid=%d fifo=%d\n",
 	       empty, full, wrapped, invalid, passed);
 	return empty && full && wrapped && invalid && passed;
+}
+
+bool channel_restart_test(void)
+{
+	static _Alignas(OPENRT64_CHANNEL_ALIGNMENT) struct openrt64_channel channel;
+	struct openrt64_channel_client original, replacement;
+	struct openrt64_message request = { .opcode = OPENRT64_CLOCK_RATE, .sequence = 1U };
+	uint8_t sent[OPENRT64_FRAME_SIZE], received[OPENRT64_FRAME_SIZE];
+	uint32_t epoch, previous;
+
+	openrt64_channel_init(&channel);
+	openrt64_encode(sent, &request);
+	if (openrt64_channel_connect(&channel, &original) != OPENRT64_CHANNEL_OK ||
+	    openrt64_channel_send(&channel, &original, sent) != OPENRT64_CHANNEL_RESETTING ||
+	    openrt64_channel_poll(&channel, received, &previous) != OPENRT64_CHANNEL_RESETTING ||
+	    openrt64_channel_send(&channel, &original, sent) != OPENRT64_CHANNEL_OK ||
+	    openrt64_channel_poll(&channel, received, &previous) != OPENRT64_CHANNEL_OK ||
+	    memcmp(sent, received, sizeof(sent)) != 0 || previous != 1U) {
+		return false;
+	}
+
+	for (size_t slot = 0; slot < OPENRT64_RING_CAPACITY; ++slot) {
+		if (openrt64_channel_send(&channel, &original, sent) != OPENRT64_CHANNEL_OK ||
+		    openrt64_channel_reply(&channel, previous, sent) != OPENRT64_CHANNEL_OK) {
+			return false;
+		}
+	}
+	if (openrt64_channel_send(&channel, &original, sent) != OPENRT64_CHANNEL_FULL ||
+	    openrt64_channel_reply(&channel, previous, sent) != OPENRT64_CHANNEL_FULL ||
+	    openrt64_channel_connect(&channel, &replacement) != OPENRT64_CHANNEL_OK ||
+	    openrt64_channel_reply(&channel, previous, sent) != OPENRT64_CHANNEL_RESETTING) {
+		return false;
+	}
+
+	for (size_t slot = 0; slot < OPENRT64_RING_CAPACITY; ++slot) {
+		if (openrt64_channel_poll(&channel, received, &epoch) != OPENRT64_CHANNEL_RESETTING ||
+		    openrt64_channel_receive(&channel, &replacement, received) !=
+			    OPENRT64_CHANNEL_RESETTING) {
+			return false;
+		}
+	}
+	request.sequence = 2U;
+	openrt64_encode(sent, &request);
+	if (openrt64_channel_poll(&channel, received, &epoch) != OPENRT64_CHANNEL_RESETTING ||
+	    openrt64_channel_poll(&channel, received, &epoch) != OPENRT64_CHANNEL_EMPTY ||
+	    openrt64_channel_receive(&channel, &replacement, received) != OPENRT64_CHANNEL_EMPTY ||
+	    openrt64_channel_send(&channel, &original, sent) != OPENRT64_CHANNEL_RESETTING ||
+	    openrt64_channel_send(&channel, &replacement, sent) != OPENRT64_CHANNEL_OK ||
+	    openrt64_channel_poll(&channel, received, &epoch) != OPENRT64_CHANNEL_OK ||
+	    memcmp(sent, received, sizeof(sent)) != 0 || epoch != 2U ||
+	    openrt64_channel_reply(&channel, previous, sent) != OPENRT64_CHANNEL_RESETTING ||
+	    openrt64_channel_reply(&channel, epoch, sent) != OPENRT64_CHANNEL_OK ||
+	    openrt64_channel_receive(&channel, &replacement, received) != OPENRT64_CHANNEL_OK ||
+	    memcmp(sent, received, sizeof(sent)) != 0) {
+		return false;
+	}
+
+	/* Seed the exhausted epoch with both endpoints stopped. */
+	channel.requested_epoch = UINT32_MAX;
+	return openrt64_channel_connect(&channel, &replacement) == OPENRT64_CHANNEL_INVALID;
 }
 
 static struct openrt64_watchdog watchdog;

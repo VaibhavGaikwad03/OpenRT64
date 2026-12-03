@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-#include <openrt64/ring.h>
+#include <openrt64/channel.h>
 #include <type_traits>
 
 static_assert(std::is_standard_layout_v<openrt64_ring>);
+static_assert(std::is_standard_layout_v<openrt64_channel>);
+static_assert(sizeof(openrt64_channel) == OPENRT64_CHANNEL_BYTES);
 
 int main()
 {
@@ -17,6 +19,18 @@ int main()
 	}
 
 	openrt64_message observed{};
-	return openrt64_decode(&observed, frame) != 0 || observed.opcode != original.opcode ||
-	       observed.sequence != original.sequence || observed.value != original.value;
+	if (openrt64_decode(&observed, frame) != 0 || observed.opcode != original.opcode ||
+	    observed.sequence != original.sequence || observed.value != original.value) {
+		return 1;
+	}
+
+	alignas(OPENRT64_CHANNEL_ALIGNMENT) openrt64_channel channel;
+	openrt64_channel_client client{};
+	uint32_t epoch = 0;
+	openrt64_channel_init(&channel);
+	return openrt64_channel_connect(&channel, &client) != OPENRT64_CHANNEL_OK ||
+	       openrt64_channel_poll(&channel, frame, &epoch) != OPENRT64_CHANNEL_RESETTING ||
+	       openrt64_channel_send(&channel, &client, frame) != OPENRT64_CHANNEL_OK ||
+	       openrt64_channel_poll(&channel, frame, &epoch) != OPENRT64_CHANNEL_OK ||
+	       epoch != client.epoch;
 }
