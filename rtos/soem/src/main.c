@@ -46,6 +46,9 @@ struct pdo_loop {
 };
 
 struct pdo_recovery {
+	struct pdo_nic_timing initial_read;
+	int64_t initial_read_finish_cycles;
+	uint8_t initial_read_index;
 	uint16_t initial_state;
 	uint16_t status_code;
 	int status_wkc;
@@ -217,10 +220,18 @@ static bool request_recovery_state(int64_t deadline, uint16_t request, uint16_t 
 	       etohs(status.alstatus) == expected && etohs(status.alstatuscode) == 0;
 }
 
-static bool perform_pdo_recovery(int64_t deadline, struct pdo_recovery *trace)
+static bool perform_pdo_recovery(int64_t deadline, struct pdo_recovery *trace, bool timing)
 {
 	ec_alstatust status = { 0 };
+	if (timing) {
+		context.port.pdo_timing = &trace->initial_read;
+	}
 	const int wkc = read_recovery_status(deadline, &status);
+	if (timing) {
+		trace->initial_read_finish_cycles = k_cycle_get_64();
+		trace->initial_read_index = context.port.lastidx;
+		context.port.pdo_timing = NULL;
+	}
 	const uint16_t state = etohs(status.alstatus);
 	const uint16_t code = etohs(status.alstatuscode);
 	trace->status_wkc = wkc;
@@ -265,16 +276,23 @@ static bool perform_pdo_recovery(int64_t deadline, struct pdo_recovery *trace)
 	return trace->safe_input.fresh && trace->safe_input.value == PDO_SAFE_INPUT;
 }
 
-static bool recover_pdo(struct pdo_loop *loop, int budget_us)
+static bool recover_pdo(struct pdo_loop *loop, int budget_us, const char *phase)
 {
 	struct pdo_recovery trace = { .safe_output_wkc = EC_NOFRAME };
 	const int64_t start = monotonic_us();
-	const bool verified = perform_pdo_recovery(start + budget_us, &trace);
+	const bool verified = perform_pdo_recovery(start + budget_us, &trace, phase != NULL);
 	const int64_t elapsed = monotonic_us() - start;
 	const bool recovered = verified && elapsed <= budget_us;
 
 	printk("SOEM pdo_outage_state working_counter=%d al_status=0x%04x al_status_code=0x%04x\n",
 	       trace.status_wkc, (unsigned int)trace.initial_state, (unsigned int)trace.status_code);
+	if (phase) {
+		printk("PDO RECOVERY %s index=%u attempts=%u first_send_cycles=%lld "
+		       "receive_cycles=%lld finish_cycles=%lld wkc=%d\n",
+		       phase, (unsigned int)trace.initial_read_index, trace.initial_read.send_attempts,
+		       (long long)trace.initial_read.first_send_cycles, (long long)trace.initial_read.receive_cycles,
+		       (long long)trace.initial_read_finish_cycles, trace.status_wkc);
+	}
 	if (trace.safe_op) {
 		printk("SOEM fallback_safe_op state=0x04 al_status=0x0004 al_status_code=0x0000\n");
 	}
@@ -316,7 +334,7 @@ static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t fi
 	if (inhibited_wkc != EC_NOFRAME || output != PDO_SAFE_OUTPUT || loop->sample.fresh) {
 		return false;
 	}
-	const bool recovered = recover_pdo(loop, REPLY_TIMEOUT_US);
+	const bool recovered = recover_pdo(loop, REPLY_TIMEOUT_US, NULL);
 	if (recovered != expect_recovery || loop->sample.fresh || loop->sample.value != last_input ||
 	    loop->output_inhibited == recovered) {
 		return false;
@@ -434,7 +452,7 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	loop->output_inhibited = true;
 	loop->sample.fresh = false;
 	*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
-	const bool recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US);
+	const bool recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US, name);
 
 	const char *actions[] = { "exchange", "early", "skipped", "inhibited", "no_budget" };
 	unsigned int fresh = 0, late = 0, skipped = 0, early = 0, inhibited = 0, bad_payload = 0;

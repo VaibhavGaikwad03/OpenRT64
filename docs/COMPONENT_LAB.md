@@ -175,4 +175,33 @@ The functional SOEM suite passed three clean-build boots and the standalone raw 
 
 The NIC port rejects mismatched EtherCAT length, index, command and address, among other header checks. SOEM cycles through 16 indexes. After reuse, a delayed reply that also matches the new request's checked fields can pass that filter. The fixture's changing output and expected input pattern detect some stale replies, including a mismatched input with a valid WKC. A reply that is identical in all observable fields remains ambiguous. This lab therefore has no general replay guarantee after index reuse. Physical qualification needs an explicit response-lifetime bound or a supported application-level validity check.
 
+#### Correlating guest stalls with Windows thread progress
+
+```powershell
+0, 3, 6 | ForEach-Object {
+  $repetitions = if ($_ -eq 6) { 10 } else { 5 }
+  & $py .\tools\qemu\run.py --target soem-timing --soem-host-trace --soem-load-workers $_ --repeat $repetitions
+}
+$logs = Join-Path $lab 'logs'
+Get-ChildItem -LiteralPath $logs -Filter 'soem-timing*-host-??.log' | ForEach-Object {
+  & $py .\tools\qemu\correlate_pdo.py $_.FullName
+}
+```
+
+Windows Performance Recorder returned `0xc5585011` when enabling CPU profiling from the current session and left no recording active. The QEMU runner's opt-in trace samples cumulative `QueryThreadCycleTime` counters for the named single TCG vCPU thread and the fixture's native thread. A separate process requests one sample per millisecond and records before and after timestamps around the counter reads. Its sampler thread runs one Windows priority step above normal to improve coverage under contention. The observer adds host work. Flat counter intervals show a lack of measured CPU progress. Scheduler events are needed to distinguish ready, blocked and preempted intervals. [Windows thread cycle counter](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-querythreadcycletime) · [Windows thread priority](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority) · [Windows scheduler events](https://learn.microsoft.com/en-us/windows/apps/trace-processing/tutorial)
+
+The runner stores packet and counter sidecars next to each `-host` guest log. For a matched slot, the guest began its send before the fixture read the complete request, and the fixture began its reply before the guest read it. Each pair bounds the offset from guest HPET nanoseconds to the host performance counter while the VM runs. The analyzer intersects the bounds within each phase. With no pairs in one phase, it can use the other phase's offset for the same uninterrupted VM boot and labels the source. It reports inconsistent bounds as unresolved. It measures counter overlap only within the host interval common to every allowed offset. Recovery records include the initial AL-status read's index, send attempts and return timestamp. The fixture records duplicate requests and which replies it completed, including during failed exchanges. [QEMU virtual clock implementation](https://github.com/qemu/qemu/blob/v10.0.2/system/cpu-timers.c)
+
+| CPU workers | Complete captures | Fresh nominal slots in complete captures | Worst nominal start error, including skips |
+| ---: | ---: | ---: | ---: |
+| 0 | 5/5 | 317/320 | 0.662 ms |
+| 3 | 5/5 | 239/320 | 13.071 ms |
+| 6 | 7/10 | 236/448 | 30.168 ms |
+
+An independent audit checked 2,368 slots, including the emitted phases of invalid boots, against the fixed release grid and the WKC and deadline rules. No complete run met both timing goals. In six-worker boot 8, slot 24 returned after 31.166 ms without a matching reply. The fixture had completed its send at least 30.956 ms before the guest returned, and the vCPU's cycle counter stayed flat for at least 29.703 ms within the slot's post-send interval. Six-worker boot 5 also showed 27.657 ms of flat vCPU counter during a 29.079 ms gap between guest HPET polls. The first series with a normal-priority sampler reproduced a 29.071 ms receive stall, but its samples were too sparse under load to locate a flat vCPU interval. The repeat runs localize much of the delay to a lack of measured vCPU progress. The scheduler state and any additional delay inside QEMU's packet path remain unresolved.
+
+Six-worker boot 3 failed discovery validation before the PDO timing phases. In boot 4 the initial AL-status read after the nominal phase timed out, and in boot 6 it timed out after the fault phase. The fixture saw one request and completed its reply in both cases, with zero ignored retransmissions. The guest returned without a matched reply after 18.358 ms and 6.948 ms from the first send, respectively. Those windows contained at least 16.890 ms and 4.663 ms of flat vCPU counter. The boot 6 correlation uses its nominal phase's clock bounds because the fault phase had no matched PDO replies. Local output inhibition held and remote SAFE-OP remained unverified in the two failed recoveries.
+
+The final evidence is in `soem-host-load0.log`, `soem-host-load3.log`, `soem-host-load6.log`, `soem-host-correlation.log` and the adjacent guest and JSON traces. The first series is archived under `logs/soem-host-normal-priority`. The three functional SOEM boots and raw Ethernet regression passed, with logs in `soem-host-functional.log` and `soem-host-raw.log`.
+
 The lab links SOEM under its GPLv3 option and keeps the dependency outside the original OpenRT64 source. Before distributing the linked firmware, review the corresponding source and notice requirements for the entire build. [Pinned SOEM licence](https://github.com/OpenEtherCATsociety/SOEM/blob/304d1c05eab77dc0d426f1a5cf09c8cc7dc03713/LICENSE.md)

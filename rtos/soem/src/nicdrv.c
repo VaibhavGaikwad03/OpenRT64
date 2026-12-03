@@ -97,6 +97,9 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 	struct pdo_nic_timing *timing = OPENRT64_SOEM_TIMING ? port->pdo_timing : NULL;
 	if (timing) {
 		timing->send_start_cycles = k_cycle_get_64();
+		if (timing->send_attempts++ == 0) {
+			timing->first_send_cycles = timing->send_start_cycles;
+		}
 	}
 	const ssize_t sent = zsock_sendto(port->socket, frame, wire_bytes, ZSOCK_MSG_DONTWAIT,
 					 (const struct sockaddr *)&link, sizeof(link));

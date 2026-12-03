@@ -1,10 +1,14 @@
 """Exercise EtherCAT over a loopback-only QEMU Ethernet link."""
 # SPDX-License-Identifier: MIT
 
+import json
 import socket
 import struct
 import subprocess
+import sys
+import threading
 import time
+from pathlib import Path
 
 from control import receive_exact
 from ethercat_slave import (ACK, ALCTL, ALSTAT, AL_SM_WATCHDOG, BWR, BRD, DLALIAS, FPRD, INIT, LRW, OP,
@@ -61,7 +65,7 @@ def next_transaction(peer, previous, used_indices, retry_reply=None):
         return request
 
 
-def exchange_soem(peer, *, timing=False):
+def exchange_soem(peer, *, timing=False, fixture_log=None):
     first = receive_request(peer)
     used_indices = {first[17]}
     reply = status_reply(first, 2, 1)
@@ -79,16 +83,22 @@ def exchange_soem(peer, *, timing=False):
     previous = exchange_discovery(peer, slave, recovery)
     previous = exchange_pdo(peer, slave, previous)
     fixture_trace = []
-    if timing:
-        previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=False)
-        previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=True)
-    else:
-        previous = exchange_pdo_outage(peer, slave, previous, 0x31, 0x4b, block_outputs=True)
-        previous = exchange_pdo_outage(peer, slave, previous, 0x61, 0x6b)
-        previous = exchange_pdo_outage(peer, slave, previous, 0x71, None)
-    expect_empty_scan(peer, previous)
-    for phase, slot, turnaround_ns in fixture_trace:
-        print(f"PDO FIXTURE {phase} slot={slot} turnaround_ns={turnaround_ns}")
+    try:
+        if timing:
+            previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=False)
+            previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=True)
+        else:
+            previous = exchange_pdo_outage(peer, slave, previous, 0x31, 0x4b, block_outputs=True)
+            previous = exchange_pdo_outage(peer, slave, previous, 0x61, 0x6b)
+            previous = exchange_pdo_outage(peer, slave, previous, 0x71, None)
+        expect_empty_scan(peer, previous)
+    finally:
+        if fixture_log is not None:
+            fixture_log.write_text(json.dumps(fixture_trace), encoding="utf-8")
+    for row in fixture_trace:
+        if row["slot"] is not None and row["sent_ns"] is not None:
+            turnaround_ns = row["sent_ns"] - row["received_ns"]
+            print(f"PDO FIXTURE {row['phase']} slot={row['slot']} turnaround_ns={turnaround_ns}")
 
 
 def exchange_discovery(peer, slave, previous):
@@ -218,6 +228,19 @@ def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=
     raise RuntimeError(f"PDO outage exchange stopped after {cycle} cycles.")
 
 
+def trace_timing_frame(peer, trace, phase, request, received_ns, *, slot=None, reply=None, action="reply"):
+    row = {
+        "phase": phase, "slot": slot, "index": request.index, "command": request.command,
+        "register": request.register, "received_ns": received_ns, "action": action,
+        "send_ns": None, "sent_ns": None,
+    }
+    trace.append(row)
+    if reply is not None:
+        row["send_ns"] = time.perf_counter_ns()
+        send_frame(peer, reply)
+        row["sent_ns"] = time.perf_counter_ns()
+
+
 def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
     first = 0x80 if inject_faults else 0x20
     phase = "fault" if inject_faults else "nominal"
@@ -229,6 +252,8 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
         frame = receive_frame(peer)
         received_ns = time.perf_counter_ns()
         if frame == previous:
+            trace_timing_frame(peer, fixture_trace, phase, Datagram.parse(frame), received_ns,
+                               action="duplicate")
             continue
         previous = frame
         request = Datagram.parse(frame)
@@ -236,7 +261,7 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
             if not recovering and (request.command, request.register) != (FPRD, ALSTAT):
                 raise RuntimeError(f"Unexpected control request during the {phase} PDO phase.")
             recovering = True
-            send_frame(peer, slave.exchange(request))
+            trace_timing_frame(peer, fixture_trace, phase, request, received_ns, reply=slave.exchange(request))
             continue
 
         data = slave.process_data(request)
@@ -247,7 +272,7 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
                 safe_prime = True
             elif not safe_prime:
                 raise RuntimeError("Scheduled PDO recovery entered OP without priming.")
-            send_frame(peer, request.reply(data, 3))
+            trace_timing_frame(peer, fixture_trace, phase, request, received_ns, reply=request.reply(data, 3))
             if slave.state == OP:
                 print(f"SOEM fixture timing {phase} exchanges={exchanges} dropped={dropped} "
                       f"low_wkc={low_wkc} safe_recovery=1.", flush=True)
@@ -261,13 +286,14 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
         exchanges += 1
         if inject_faults and slot == 6:
             dropped += 1
+            trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, action="drop")
             continue
         if inject_faults and slot == 4:
             low_wkc += 1
-            send_frame(peer, request.reply(bytes((data[0], 0xe1)), 2))
+            reply = request.reply(bytes((data[0], 0xe1)), 2)
         else:
-            send_frame(peer, request.reply(data, 3))
-        fixture_trace.append((phase, slot, time.perf_counter_ns() - received_ns))
+            reply = request.reply(data, 3)
+        trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, reply=reply)
     raise RuntimeError(f"Scheduled PDO phase {phase} did not complete.")
 
 
@@ -290,7 +316,7 @@ def expect_empty_scan(peer, previous):
     raise RuntimeError("The no-slave scan never reached its discovery read.")
 
 
-def run_ethernet(cmd, log, pass_status, exchange, marker):
+def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None):
     with socket.socket() as listener, log.open("wb") as serial:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -298,18 +324,36 @@ def run_ethernet(cmd, log, pass_status, exchange, marker):
         port = listener.getsockname()[1]
         cmd = [*cmd, "-netdev", f"socket,id=wire,connect=127.0.0.1:{port}",
                "-device", "e1000,netdev=wire"]
+        if thread_log is not None:
+            cmd.extend(("-name", "debug-threads=on"))
         with subprocess.Popen(cmd, stdout=serial, stderr=subprocess.STDOUT) as process:
+            sampler = None
             try:
                 peer, _ = listener.accept()
                 with peer:
                     peer.settimeout(5)
                     peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    if thread_log is not None:
+                        sampler = subprocess.Popen([
+                            Path(sys.base_prefix) / "python.exe",
+                            Path(__file__).with_name("host_thread_trace.py"),
+                            str(process.pid), str(threading.get_native_id()), thread_log,
+                        ])
                     exchange(peer)
                     code = process.wait(timeout=10)
             finally:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+                if sampler is not None:
+                    try:
+                        sampler_code = sampler.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        sampler.kill()
+                        sampler.wait()
+                        raise
+            if sampler is not None and sampler_code != 0:
+                raise RuntimeError(f"Windows thread sampler failed for {log}.")
 
     output = log.read_text(encoding="utf-8", errors="replace")
     print(output, end="", flush=True)

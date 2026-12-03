@@ -178,6 +178,8 @@ def main():
     max_workers = os.cpu_count() or 1
     parser.add_argument("--soem-load-workers", type=int, default=0, metavar="N",
                         help=f"CPU load workers per SOEM timing boot (0 to {max_workers})")
+    parser.add_argument("--soem-host-trace", action="store_true",
+                        help="record Windows thread counters and loopback timestamps")
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
@@ -185,6 +187,8 @@ def main():
         parser.error(f"--soem-load-workers must be between 0 and {max_workers}")
     if args.soem_load_workers and args.target != "soem-timing":
         parser.error("--soem-load-workers requires --target soem-timing")
+    if args.soem_host_trace and args.target != "soem-timing":
+        parser.error("--soem-host-trace requires --target soem-timing")
     if " " in str(LAB):
         parser.error("Set OPENRT64_LAB_DIR to a lab directory without spaces and run setup.ps1 there. "
                      "The pinned Zephyr compiler flags use unquoted paths inside the lab.")
@@ -224,6 +228,8 @@ def main():
                         f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}"),
                        conf="../raw_ethernet/prj.conf")
         log_name = f"{name}-load{args.soem_load_workers}" if args.soem_load_workers else name
+        if args.soem_host_trace:
+            log_name += "-host"
         if timing:
             print(f"SOEM timing load_workers={args.soem_load_workers} logical_cpus={max_workers}",
                   flush=True)
@@ -231,10 +237,18 @@ def main():
         for index in range(1, args.repeat + 1):
             marker = "OPENRT64 SOEM TIMING CAPTURED" if timing else "OPENRT64 SOEM PASS"
             log = logs / f"{log_name}-{index:02}.log"
+            fixture_log = thread_log = None
+            if args.soem_host_trace:
+                fixture_log = log.with_suffix(".fixture.json")
+                thread_log = log.with_suffix(".threads.json")
             try:
+                if args.soem_host_trace:
+                    for output in (log, fixture_log, thread_log):
+                        output.unlink(missing_ok=True)
                 with cpu_load(args.soem_load_workers):
                     run_ethernet(guest_command(images, "1"), log, QEMU_PASS_STATUS,
-                                 partial(exchange_soem, timing=timing), marker)
+                                 partial(exchange_soem, timing=timing, fixture_log=fixture_log), marker,
+                                 thread_log=thread_log)
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 if not timing:
                     raise

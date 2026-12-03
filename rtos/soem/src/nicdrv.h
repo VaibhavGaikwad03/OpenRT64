@@ -6,9 +6,11 @@
 #include <soem/ec_type.h>
 
 struct pdo_nic_timing {
+	int64_t first_send_cycles;
 	int64_t send_start_cycles;
 	int64_t send_end_cycles;
 	int64_t receive_cycles;
+	unsigned int send_attempts;
 };
 
 typedef struct {
