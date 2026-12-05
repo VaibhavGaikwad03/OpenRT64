@@ -222,14 +222,16 @@ def verify_server_restart(library):
 
 @contextmanager
 def run_ivshmem_peer(peer, backing, mode, marker):
-    with subprocess.Popen([peer, backing, mode], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True) as process:
+    log = backing.parent / f"{mode}.log"
+    with log.open("w") as output, subprocess.Popen(
+            [peer, backing, mode], stdout=output, stderr=subprocess.STDOUT) as process:
         try:
-            yield
-            output, _ = process.communicate(timeout=15)
-            if process.returncode != 0 or marker not in output:
-                raise RuntimeError(f"Windows IVSHMEM {mode} failed.\n{output}")
-            print(output, end="", flush=True)
+            yield log
+            result = process.wait(timeout=15)
+            text = log.read_text(encoding="ascii")
+            if result != 0 or marker not in text:
+                raise RuntimeError(f"Windows IVSHMEM {mode} failed.\n{text}")
+            print(text, end="", flush=True)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -260,27 +262,47 @@ def verify_ivshmem_peer(library, sdk):
     print("Windows IVSHMEM peer file-mapping tests PASS.", flush=True)
 
 
+def fill_ivshmem_queues(library, channel, expected_epoch, deadline):
+    epoch = ctypes.c_uint32()
+    frame = ctypes.create_string_buffer(FRAME.size)
+    poll = library.openrt64_channel_poll
+    reply = library.openrt64_channel_reply
+    for sequence in range(CAPACITY + 1):
+        retry(poll, channel, frame, ctypes.byref(epoch), busy_codes=(EMPTY, RESETTING),
+              deadline=deadline)
+        if epoch.value != expected_epoch or FRAME.unpack(frame.raw) != (b"OR64", 1, 1, 0, sequence, 0):
+            raise RuntimeError("The native peer submitted an unexpected request while filling the queues.")
+        response = FRAME.pack(b"OR64", 1, 0x81, 0, sequence, 10000)
+        expected = FULL if sequence == CAPACITY else OK
+        if reply(channel, epoch.value, response) != expected:
+            raise RuntimeError("The native peer's reply queue did not produce the expected backpressure.")
+    return response
+
+
+def answer_ivshmem_queries(library, channel, expected_epoch, deadline):
+    epoch = ctypes.c_uint32()
+    frame = ctypes.create_string_buffer(FRAME.size)
+    queries = [(1, sequence) for sequence in range(1000, 1000 + EXCHANGES)]
+    queries.extend([(2, 2000), (2, 2001)])
+    for opcode, sequence in queries:
+        retry(library.openrt64_channel_poll, channel, frame, ctypes.byref(epoch), busy_codes=(EMPTY, RESETTING),
+              deadline=deadline)
+        if epoch.value != expected_epoch or FRAME.unpack(frame.raw) != (b"OR64", 1, opcode, 0, sequence, 0):
+            raise RuntimeError("The native peer submitted a stale or unexpected request.")
+        cycles = (time.monotonic_ns() // 1_000_000) & 0xffffffff
+        response = FRAME.pack(b"OR64", 1, opcode | 0x80, 0, sequence, 10000 if opcode == 1 else cycles)
+        if library.openrt64_channel_reply(channel, epoch.value, response) != OK:
+            raise RuntimeError("Could not reply to the native Windows peer.")
+
+
 def exchange_ivshmem_peer(library, peer, backing, channel):
     epoch = ctypes.c_uint32()
     frame = ctypes.create_string_buffer(FRAME.size)
     poll = library.openrt64_channel_poll
     reply = library.openrt64_channel_reply
-
-    with run_ivshmem_peer(peer, backing, "original",
-                          "OPENRT64 IVSHMEM BACKPRESSURE PASS requests=8 replies=8 pending=1"):
-        deadline = time.monotonic() + 15
-        for sequence in range(CAPACITY + 1):
-            retry(poll, channel, frame, ctypes.byref(epoch), busy_codes=(EMPTY, RESETTING),
-                  deadline=deadline)
-            if epoch.value != 1 or FRAME.unpack(frame.raw) != (b"OR64", 1, 1, 0, sequence, 0):
-                raise RuntimeError("The native original peer submitted an unexpected request.")
-            if sequence < CAPACITY:
-                response = FRAME.pack(b"OR64", 1, 0x81, 0, sequence, 10000)
-                if reply(channel, epoch.value, response) != OK:
-                    raise RuntimeError("The native peer's reply queue filled prematurely.")
-        pending = FRAME.pack(b"OR64", 1, 0x81, 0, CAPACITY, 10000)
-        if reply(channel, 1, pending) != FULL:
-            raise RuntimeError("Expected one pending response to encounter backpressure.")
+    full = "OPENRT64 IVSHMEM BACKPRESSURE PASS requests=8 replies=8 pending=1"
+    with run_ivshmem_peer(peer, backing, "original", full):
+        pending = fill_ivshmem_queues(library, channel, 1, time.monotonic() + 15)
 
     with run_ivshmem_peer(peer, backing, "replacement",
                           f"OPENRT64 IVSHMEM RESTART PASS epoch=2 ordered={EXCHANGES}"):
@@ -294,16 +316,18 @@ def exchange_ivshmem_peer(library, peer, backing, channel):
             if poll(channel, frame, ctypes.byref(epoch)) != RESETTING:
                 raise RuntimeError("The native replacement published before the queue reset.")
 
-        queries = [(1, sequence) for sequence in range(1000, 1000 + EXCHANGES)]
-        queries.extend([(2, 2000), (2, 2001)])
-        for opcode, sequence in queries:
-            retry(poll, channel, frame, ctypes.byref(epoch), busy_codes=(EMPTY,), deadline=deadline)
-            if epoch.value != 2 or FRAME.unpack(frame.raw) != (b"OR64", 1, opcode, 0, sequence, 0):
-                raise RuntimeError("The native replacement submitted a stale or unexpected request.")
-            cycles = (time.monotonic_ns() // 1_000_000) & 0xffffffff
-            response = FRAME.pack(b"OR64", 1, opcode | 0x80, 0, sequence, 10000 if opcode == 1 else cycles)
-            if reply(channel, epoch.value, response) != OK:
-                raise RuntimeError("Could not reply to the native Windows peer.")
+        answer_ivshmem_queries(library, channel, 2, deadline)
+
+    with run_ivshmem_peer(peer, backing, "server-restart",
+                          f"OPENRT64 IVSHMEM SERVER RESTART PASS epoch=4 ordered={EXCHANGES}") as log:
+        deadline = time.monotonic() + 15
+        fill_ivshmem_queues(library, channel, 3, deadline)
+        while full not in log.read_text(encoding="ascii"):
+            if time.monotonic() > deadline:
+                raise RuntimeError("The peer did not fill both queues before server startup.")
+            time.sleep(0.001)
+        library.openrt64_channel_start_server(channel)
+        answer_ivshmem_queries(library, channel, 4, deadline)
 
 
 def verify():

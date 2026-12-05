@@ -119,19 +119,6 @@ static void verify_exchanges(struct openrt64_channel *channel, struct openrt64_c
 	       milestone, client->epoch, EXCHANGES, before, after);
 }
 
-void exercise_ivshmem_peer(struct openrt64_channel *channel, bool original)
-{
-	struct openrt64_channel_client client;
-	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK &&
-		client.epoch == (original ? 1U : 2U), "could not start the expected session");
-	if (original) {
-		fill_queues(channel, &client);
-	} else {
-		verify_exchanges(channel, &client, "RESTART");
-	}
-}
-
-#ifndef _WIN32
 static void exercise_server_restart(struct openrt64_channel *channel)
 {
 	struct openrt64_channel_client client;
@@ -156,6 +143,26 @@ static void exercise_server_restart(struct openrt64_channel *channel)
 	verify_exchanges(channel, &client, "SERVER RESTART");
 }
 
+void exercise_ivshmem_peer(struct openrt64_channel *channel, enum ivshmem_peer_mode mode)
+{
+	if (mode == IVSHMEM_PEER_SERVER_RESTART) {
+		exercise_server_restart(channel);
+		return;
+	}
+
+	require(mode == IVSHMEM_PEER_ORIGINAL || mode == IVSHMEM_PEER_REPLACEMENT, "unknown peer mode");
+	const bool original = mode == IVSHMEM_PEER_ORIGINAL;
+	struct openrt64_channel_client client;
+	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK &&
+		client.epoch == (original ? 1U : 2U), "could not start the expected session");
+	if (original) {
+		fill_queues(channel, &client);
+	} else {
+		verify_exchanges(channel, &client, "RESTART");
+	}
+}
+
+#ifndef _WIN32
 int main(int argc, char **argv)
 {
 	require(argc == 3, "expected backing file and init, original, replacement or server-restart mode");
@@ -173,10 +180,14 @@ int main(int argc, char **argv)
 	close(fd);
 	if (init) {
 		openrt64_channel_init(channel);
-	} else if (restart) {
-		exercise_server_restart(channel);
 	} else {
-		exercise_ivshmem_peer(channel, original);
+		enum ivshmem_peer_mode mode = IVSHMEM_PEER_REPLACEMENT;
+		if (original) {
+			mode = IVSHMEM_PEER_ORIGINAL;
+		} else if (restart) {
+			mode = IVSHMEM_PEER_SERVER_RESTART;
+		}
+		exercise_ivshmem_peer(channel, mode);
 	}
 	return EXIT_SUCCESS;
 }

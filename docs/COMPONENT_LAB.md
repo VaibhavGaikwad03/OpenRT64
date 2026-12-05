@@ -98,15 +98,23 @@ The Windows peer builds from the same C lab protocol as the Linux client. In dev
 
 On 4 December 2026 the native executable passed the file-backed restart fixture on Windows 11 build 26200. A Python test server used the SDK to fill both eight-slot queues and hold one pending reply. A replacement process reopened the same Unicode file path, invalidated the pending reply and completed 256 ordered clock-rate queries. It also confirmed progress in the fixture's simulated release counter. The peer rejected an undersized file, reported the missing IVSHMEM interface through its device probe, and refused initialisation in device mode. The shared C peer also passed three more live Linux-to-Zephyr boots. Results are in `logs/ivshmem-windows-peer.log`, `logs/ivshmem-windows-device-controls.log` and `logs/ivshmem-shared-peer-regression.log` under the lab directory.
 
-Run `tools/sdk/test_ring.py` to compile and test `build/sdk/ivshmem-peer.exe`. The guest test requires a disposable Windows 11 image on an IVSHMEM-capable hypervisor. Use a fresh shared backing region as in the Linux test and expose it to both guests. Bind the [verified IVSHMEM package](#windows-ivshmem-driver-preflight) inside the disposable Windows guest. Run the peer's three device operations there, sequentially, while Zephyr stays active.
+On 5 December 2026 the Windows executable also passed `server-restart` over a local Windows file mapping. The same process held its mapping while the test server restarted, confirmed that the previous session could neither send nor read queued replies, and completed 256 ordered queries in epoch 4. The shared peer code passed two more live Linux-to-Zephyr QEMU restart iterations. The Windows host device controls for `probe` and `server-restart` reported no present IVSHMEM interface. The [Looking Glass B7 package](#windows-ivshmem-driver-preflight) passed the offline signing checks again. The local guest transfer ISO contains the checked INF, CAT and SYS and the tested executable. All four files were read back and compared byte for byte. See `logs/ivshmem-windows-server-restart.log`, `logs/ivshmem-shared-restart-guest-prep.log` and `logs/ivshmem-windows-guest-*.log` under the lab directory.
+
+#### Windows guest qualification
+
+Run `tools/sdk/test_ring.py` to compile and test `build/sdk/ivshmem-peer.exe`. Prepare a disposable Windows 11 x64 guest on an IVSHMEM-capable hypervisor. Attach the lab's `ivshmem-windows-guest.iso` as read-only media, or transfer the executable and the three verified driver files to the guest. Use a fresh zeroed 4 KiB backing file and present it as IVSHMEM BAR2 to both guests. Keep the same file and Windows mapping alive across the Zephyr restart.
+
+From an elevated PowerShell inside the Windows guest, change to the directory containing the transferred files and bind the driver. Record the guest build, Secure Boot and memory integrity status, device binding and probe output. Then run the peer commands in order while Zephyr is active.
 
 ```powershell
+pnputil.exe /add-driver .\ivshmem.inf /install
 .\ivshmem-peer.exe --device probe
 .\ivshmem-peer.exe --device original
 .\ivshmem-peer.exe --device replacement
+.\ivshmem-peer.exe --device server-restart
 ```
 
-Record the probe details and expect one backpressure and one epoch 2 restart result with 256 queries. The file-backed fixture provides the local Windows client result. Device binding, cache attributes and coherence with a real Windows guest are pending.
+Wait for the `BACKPRESSURE PASS` line from `server-restart`, then stop and start the Zephyr VM within 60 seconds using the same file. Expect the original mode to fill both queues, replacement to complete 256 queries in epoch 2, and server restart to complete 256 queries in epoch 4 after detecting the invalidated session. Check that both guest processes accessed the same backing region and record the Windows mapping protection and observed coherence. Driver binding, effective cache behavior and live exchange with a Windows guest are pending. Microsoft offers a 90-day evaluation with registration. [Windows 11 Enterprise Evaluation](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise)
 
 ## Emulated Ethernet and upstream SOEM
 
@@ -170,7 +178,7 @@ The fixture now serves fixed RxPDO, TxPDO and SyncManager categories in its SII 
 | Output `0x36`, deliberately low working counter | 2 | `0xe1` | `0xb7`, stale |
 | Output `0x48`, valid reply after two mismatched replies | 3 | `0xed` | `0xed`, fresh |
 
-The fixture delivers the late answer from the lost cycle and a reply with the current index but a wrong logical address before the valid recovery reply. The guest then verifies 24 more OP cycles, passing through the 16-index wrap, and repeats the silent discovery check. The initial mapping build failed to link because the additional upstream code references `osal_current_time` for error timestamps. The Zephyr port now timestamps those diagnostics with guest uptime. The failed build is recorded in `soem-pdo-probe.log`.
+The fixture delivers the late answer from the lost cycle and a reply with the current index but a wrong logical address before the valid recovery reply. In the original run, the guest verified 24 more OP cycles across the 16-index wrap before repeating the silent discovery check. The initial mapping build failed to link because the additional upstream code references `osal_current_time` for error timestamps. The Zephyr port now timestamps those diagnostics with guest uptime. The failed build is recorded in `soem-pdo-probe.log`.
 
 On 3 December 2026, a clean build passed ten consecutive QEMU boots with 29 PDO attempts per boot, including all 24 repeated OP cycles on every boot. The 80 ms lost-reply check took 80.4–89.9 ms of guest time. The standalone raw Ethernet test also passed. Evidence is in `soem-pdo-validation.log`, `soem-pdo/soem-zephyr-01.log` through `soem-pdo/soem-zephyr-10.log` and `raw-ethernet-pdo-regression.log` under the lab's `logs` directory.
 
@@ -206,6 +214,34 @@ The loopback fixture drives the faults by observing EtherCAT requests. The guest
 | Fresh recovery | Answer the following AL-status read at its new index and serve the full recovery sequence. | Recovery completed in 1.423–2.276 ms. The guest sent zero in OP before resuming application output with a fresh WKC 3 sample. |
 
 An independent audit verified all ten fixture sequences against the guest boot logs. The log is `soem-al-status-recovery.log`, with individual guest logs named `soem-zephyr-01.log` through `soem-zephyr-10.log`. The timing guest captured all three regression boots, and the raw Ethernet regression passed. Their logs are `soem-al-status-timing-regression.log` and `soem-al-status-ethernet-regression.log`. The replay checks a retired index before reuse. Replies with identical checked fields after index reuse remain ambiguous.
+
+### PDO receive frame budget
+
+The Zephyr SOEM port checks up to four received frames per PDO wait on the existing single-frame mapping. It stops at the receive deadline or when it accepts a matching frame. If the fourth frame is rejected, the port reports no frame and records an exhausted receive budget. Normal working-counter validation still determines whether a matched frame supplies a fresh sample. Discovery and AL-status transactions use their existing timed retry path.
+
+The functional fixture sends three rejected frames before a valid response to check that the last available slot can still yield a fresh sample. It also sends four malformed responses in each of three consecutive PDO waits. The guest must report three exhausted waits, keep the previous sample stale, inhibit application output and complete the existing zero-output SAFE-OP and OP recovery before it resumes. Use the same `--target soem --clean --repeat 10` command above. The four-frame cap covers packet matching in this loopback guest. Physical NIC interrupt and receive-queue work and reply validity after index reuse still require qualification.
+
+On 5 December 2026 all ten QEMU boots accepted the valid fourth response and passed all 30 budget-exhaustion waits. The guest observed 15.7–22.7 ms elapsed for the paced waits against an 80 ms timeout, then sent zero in OP before resuming application output. The first fixture attempt sent replies back to back and some failed to reach the receive loop. The recorded run spaces the synthetic invalid frames 5 ms apart to test the guest frame limit. Results are in `logs/soem-pdo-rx-budget.log` and `logs/soem-pdo-rx-budget/` under the lab directory. The standalone Ethernet regression passed and all three scheduled runs captured valid traces. Two nominal phases met the emulator timing goal and one missed it. The regression logs are `logs/soem-pdo-rx-budget-ethernet.log` and `logs/soem-pdo-rx-budget-timing.log`.
+
+### PDO wire index rotation
+
+The Zephyr port keeps 16 SOEM TX/RX buffers. A single-datagram logical read/write (LRW) request takes the next wire index in the range 16–255 on its first transmission. The matcher compares the received index with the stored transmit header. Buffer access continues to use the SOEM buffer index. Discovery and configured-address state requests use the original indexes 0–15. [EtherCAT datagram layout](https://www.ethercat.org/download/documents/EtherCAT_Device_Protocol_Poster.pdf#page=1)
+
+The functional fixture checks every PDO index through one full rotation and wrap, then verifies the existing loss and recovery cases. The guest checks 256 consecutive operational samples in the extended case alongside the other PDO exchanges. Run `--target soem --clean --repeat 10`. The scheduled variant keeps the 24 warm-up exchanges. The 240-request rotation reduces how often a PDO index is reused. To qualify a response-lifetime bound, measure the fastest supported reuse interval, including recovery bursts, and account for queued replies through NIC and link reset. A supported application-level freshness check is also a candidate.
+
+On 5 December 2026 the first clean-build boot passed the index rotation and then timed out on an AL-status read during recovery. A repeat with the same build and no concurrent builds passed all ten functional boots. Each boot verified all 240 wire indexes, one wrap, 256 consecutive valid operational samples and the receive budget and recovery checks. The standalone raw Ethernet regression passed. All three scheduled runs captured valid traces, and two nominal phases met the emulator timing goal. The combined logs are `logs/soem-pdo-wire-index*.log`. The successful serial logs are under `logs/soem-pdo-wire-index/`.
+
+### PDO index reuse guard
+
+The Zephyr port records the local monotonic timestamp at return from each PDO send attempt. A reused wire index must be old enough before another frame can be sent. During the holdoff, the driver keeps the same index selected and reports a missed exchange without sending, waiting or scanning. The existing PDO logic keeps the last input stale and inhibits output after three consecutive misses. The 1 ms default is a lab value.
+
+The functional run first completes a full index rotation at the default, then uses a 2 s test interval. It requires three application sends to be blocked and both zero-output priming attempts to be blocked while the simulated slave holds SAFE-OP. After the interval expires, the same holdoff remains active through recovery, zero output is verified in OP, and a fresh application sample can be accepted. Run `--target soem --clean --repeat 10` from the repo root.
+
+On 5 December 2026 all ten functional boots passed. The fixture saw zero PDO transmissions during the deliberate deferrals. The guest recorded 30 blocked application sends, 20 blocked primes and ten successful recoveries. Initial runs passed the new case and later stopped at a watchdog or AL-status timeout. The fixture now paces replies only between frames, and waits with a total budget of 6 ms or less poll the socket nonblocking against the existing deadline. The final run retained the earlier frame-limit, late-reply and recovery cases. The run log is `logs/soem-pdo-reuse-holdoff.log`, with individual boots in `logs/soem-pdo-reuse-holdoff/` and initial failures in `logs/soem-pdo-reuse-holdoff-*.log`.
+
+The raw Ethernet regression passed. All three scheduled boots produced valid traces and delivered 64 fresh nominal samples per boot. Two nominal phases met the emulator timing goal. The remaining nominal phase exceeded the release jitter target at 21.9 µs. Those logs are `logs/soem-pdo-reuse-holdoff-ethernet.log` and `logs/soem-pdo-reuse-holdoff-timing.log`.
+
+The guard uses timestamps held in the current NIC session. Deployment requires a verified bound on transmit queueing, replies in flight, and receive queue residence on the target link. Reset and reopen also need a defined quiesce and drain procedure before PDOs resume.
 
 ### Scheduled PDO exchange at 1 ms
 
@@ -257,7 +293,7 @@ The three-worker run had one timeout before the first EtherCAT result. Two six-w
 
 The functional SOEM suite passed three clean-build boots and the standalone raw Ethernet check passed. Both instrumented tick-sleep boots captured valid traces and missed the timing goals. The same trace audit passed for their 256 slot records. These runs are recorded in `soem-timing-stages-functional.log`, `raw-ethernet-timing-stages.log` and `soem-timing-stages-sleep.log`.
 
-The NIC port rejects mismatched EtherCAT length, index, command and address, among other header checks. SOEM cycles through 16 indexes. After reuse, a delayed reply that also matches the new request's checked fields can pass that filter. The fixture's changing output and expected input pattern detect some stale replies, including a mismatched input with a valid WKC. A reply that is identical in all observable fields remains ambiguous. This lab therefore has no general replay guarantee after index reuse. Physical qualification needs an explicit response-lifetime bound or a supported application-level validity check.
+The NIC port rejects mismatched EtherCAT length, index, command and address, among other header checks. These timing captures used 16 indexes. The later PDO rotation covers 240 indexes on the wire. A reply identical in all observable fields remains ambiguous after reuse. The fixture's changing output and expected input pattern provide an additional check for this simulated slave. Physical qualification needs an explicit response-lifetime bound or a supported application-level freshness check. [PDO index rotation](#pdo-wire-index-rotation)
 
 #### Correlating guest stalls with Windows thread progress
 

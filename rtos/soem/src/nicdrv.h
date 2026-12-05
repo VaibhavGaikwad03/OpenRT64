@@ -5,6 +5,11 @@
 #include <stdint.h>
 #include <soem/ec_type.h>
 
+enum {
+	PDO_RX_FRAME_BUDGET = 4,
+	PDO_WIRE_INDEX_COUNT = UINT8_MAX + 1 - EC_MAXBUF,
+};
+
 struct pdo_nic_timing {
 	int64_t first_send_cycles;
 	int64_t send_start_cycles;
@@ -18,8 +23,13 @@ typedef struct {
 	int ifindex;
 	unsigned int rejected_frames;
 	unsigned int wrong_register_frames;
+	unsigned int pdo_rx_budget_exhaustions;
+	unsigned int pdo_reuse_deferrals;
 	struct pdo_nic_timing *pdo_timing;
+	uint64_t pdo_reuse_holdoff_cycles;
+	uint64_t pdo_last_tx_cycles[PDO_WIRE_INDEX_COUNT];
 	uint8 lastidx;
+	uint8_t next_pdo_wire_index;
 	int txbuflength[EC_MAXBUF];
 	int rxbufstat[EC_MAXBUF];
 	ec_bufT txbuf[EC_MAXBUF];

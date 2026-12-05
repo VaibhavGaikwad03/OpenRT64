@@ -95,7 +95,7 @@ static bool validate_view(void *address, uint64_t bytes, DWORD *protection)
 	return true;
 }
 
-static int run_device(bool probe, bool original)
+static int run_device(enum ivshmem_peer_mode mode)
 {
 	HANDLE device = open_device();
 	if (device == INVALID_HANDLE_VALUE) {
@@ -122,8 +122,8 @@ static int run_device(bool probe, bool original)
 	if (valid) {
 		printf("OPENRT64 WINDOWS IVSHMEM MAP peer=%u bytes=%" PRIu64 " protection=0x%lx cache=cached\n",
 		       (unsigned int)map.peer, map.bytes, (unsigned long)protection);
-		if (!probe) {
-			exercise_ivshmem_peer(map.address, original);
+		if (mode != IVSHMEM_PEER_PROBE) {
+			exercise_ivshmem_peer(map.address, mode);
 		}
 	}
 	if (!DeviceIoControl(device, IVSHMEM_UNMAP, NULL, 0, NULL, 0, &returned, NULL)) {
@@ -134,7 +134,7 @@ static int run_device(bool probe, bool original)
 	return valid ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-static int run_backing_file(const wchar_t *path, bool init, bool original)
+static int run_backing_file(const wchar_t *path, enum ivshmem_peer_mode mode)
 {
 	HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
 				  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -171,10 +171,10 @@ static int run_backing_file(const wchar_t *path, bool init, bool original)
 
 	DWORD protection;
 	bool valid = validate_view(view, (uint64_t)size.QuadPart, &protection);
-	if (valid && init) {
+	if (valid && mode == IVSHMEM_PEER_INIT) {
 		openrt64_channel_init(view);
 	} else if (valid) {
-		exercise_ivshmem_peer(view, original);
+		exercise_ivshmem_peer(view, mode);
 	}
 	if (!UnmapViewOfFile(view)) {
 		windows_error("could not unmap the backing file", GetLastError());
@@ -183,24 +183,36 @@ static int run_backing_file(const wchar_t *path, bool init, bool original)
 	return valid ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+static enum ivshmem_peer_mode parse_mode(const wchar_t *name)
+{
+	static const wchar_t *const names[] = {
+		[IVSHMEM_PEER_INVALID] = L"",
+		[IVSHMEM_PEER_INIT] = L"init",
+		[IVSHMEM_PEER_PROBE] = L"probe",
+		[IVSHMEM_PEER_ORIGINAL] = L"original",
+		[IVSHMEM_PEER_REPLACEMENT] = L"replacement",
+		[IVSHMEM_PEER_SERVER_RESTART] = L"server-restart",
+	};
+	for (size_t mode = 1; mode < sizeof(names) / sizeof(names[0]); ++mode) {
+		if (wcscmp(name, names[mode]) == 0) {
+			return (enum ivshmem_peer_mode)mode;
+		}
+	}
+	return IVSHMEM_PEER_INVALID;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
 	if (argc != 3) {
-		fprintf(stderr, "Usage: ivshmem-peer.exe --device probe|original|replacement\n"
-				"       ivshmem-peer.exe BACKING_FILE init|original|replacement\n");
+		fprintf(stderr, "Usage: ivshmem-peer.exe --device probe|original|replacement|server-restart\n"
+				"       ivshmem-peer.exe BACKING_FILE init|original|replacement|server-restart\n");
 		return EXIT_FAILURE;
 	}
 	const bool device = wcscmp(argv[1], L"--device") == 0;
-	const bool original = wcscmp(argv[2], L"original") == 0;
-	const bool replacement = wcscmp(argv[2], L"replacement") == 0;
-	const bool probe = wcscmp(argv[2], L"probe") == 0;
-	const bool init = wcscmp(argv[2], L"init") == 0;
-	if (device && (probe || original || replacement)) {
-		return run_device(probe, original);
+	const enum ivshmem_peer_mode mode = parse_mode(argv[2]);
+	if (mode == IVSHMEM_PEER_INVALID || mode == (device ? IVSHMEM_PEER_INIT : IVSHMEM_PEER_PROBE)) {
+		fprintf(stderr, "IVSHMEM FAIL: unsupported mode for the selected mapping\n");
+		return EXIT_FAILURE;
 	}
-	if (!device && (init || original || replacement)) {
-		return run_backing_file(argv[1], init, original);
-	}
-	fprintf(stderr, "IVSHMEM FAIL: unsupported mode for the selected mapping\n");
-	return EXIT_FAILURE;
+	return device ? run_device(mode) : run_backing_file(argv[1], mode);
 }

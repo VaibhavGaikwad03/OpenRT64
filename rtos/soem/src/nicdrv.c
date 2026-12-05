@@ -14,6 +14,8 @@
 
 enum { MIN_FRAME_BYTES = 60 };
 
+BUILD_ASSERT(EC_MAXBUF < UINT8_MAX, "PDO wire indexes require space above the SOEM buffer indexes");
+
 static struct sockaddr_ll packet_address(int ifindex)
 {
 	return (struct sockaddr_ll) {
@@ -52,9 +54,17 @@ int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
 	}
 	port->socket = socket;
 	port->lastidx = 0;
+	port->next_pdo_wire_index = EC_MAXBUF;
 	port->rejected_frames = 0;
 	port->wrong_register_frames = 0;
+	port->pdo_rx_budget_exhaustions = 0;
+	port->pdo_reuse_deferrals = 0;
 	port->pdo_timing = NULL;
+	/* Exercise the guard with a 1 ms holdoff in the QEMU lab. */
+	port->pdo_reuse_holdoff_cycles = k_us_to_cyc_ceil64(USEC_PER_MSEC);
+	for (size_t i = 0; i < ARRAY_SIZE(port->pdo_last_tx_cycles); ++i) {
+		port->pdo_last_tx_cycles[i] = UINT64_MAX;
+	}
 	memset(port->rxbufstat, EC_BUF_EMPTY, sizeof(port->rxbufstat));
 	for (size_t idx = 0; idx < EC_MAXBUF; ++idx) {
 		uint8_t *frame = port->txbuf[idx];
@@ -92,6 +102,23 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 	uint8_t *frame = port->txbuf[idx];
 	const size_t length = port->txbuflength[idx];
 	const size_t wire_bytes = MAX(length, MIN_FRAME_BYTES);
+	uint8_t *datagram = frame + ETH_HEADERSIZE;
+	const size_t index_offset = offsetof(ec_comt, index);
+	if (port->rxbufstat[idx] == EC_BUF_ALLOC && datagram[offsetof(ec_comt, command)] == EC_CMD_LRW &&
+	    (sys_get_le16(datagram + offsetof(ec_comt, dlength)) & EC_DATAGRAMFOLLOWS) == 0U) {
+		/* The lab's single-datagram PDOs rotate through the unused wire indexes. */
+		const uint8_t wire_index = port->next_pdo_wire_index;
+		const uint64_t last_tx = port->pdo_last_tx_cycles[wire_index - EC_MAXBUF];
+		const uint64_t now = k_cycle_get_64();
+		if (last_tx != UINT64_MAX &&
+		    (now < last_tx || now - last_tx < port->pdo_reuse_holdoff_cycles)) {
+			/* Preserve this index and let SOEM see a missed exchange without waiting. */
+			++port->pdo_reuse_deferrals;
+			return -1;
+		}
+		datagram[index_offset] = wire_index;
+		port->next_pdo_wire_index = wire_index == UINT8_MAX ? EC_MAXBUF : wire_index + 1U;
+	}
 	memset(frame + length, 0, wire_bytes - length);
 	const struct sockaddr_ll link = packet_address(port->ifindex);
 	struct pdo_nic_timing *timing = OPENRT64_SOEM_TIMING ? port->pdo_timing : NULL;
@@ -103,8 +130,16 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 	}
 	const ssize_t sent = zsock_sendto(port->socket, frame, wire_bytes, ZSOCK_MSG_DONTWAIT,
 					 (const struct sockaddr *)&link, sizeof(link));
-	if (timing) {
-		timing->send_end_cycles = k_cycle_get_64();
+	const uint8_t wire_index = datagram[index_offset];
+	if (timing || wire_index >= EC_MAXBUF) {
+		const uint64_t finished = k_cycle_get_64();
+		if (timing) {
+			timing->send_end_cycles = finished;
+		}
+		if (wire_index >= EC_MAXBUF) {
+			/* Retain the timestamp even if the driver reports a send error. */
+			port->pdo_last_tx_cycles[wire_index - EC_MAXBUF] = finished;
+		}
 	}
 	if (sent != (ssize_t)wire_bytes) {
 		return -1;
@@ -119,6 +154,7 @@ static int match_frame(ecx_portt *port, uint8 idx, ssize_t received)
 	const uint8_t *payload = ethernet + ETH_HEADERSIZE;
 	const size_t payload_bytes = port->txbuflength[idx] - ETH_HEADERSIZE;
 	const size_t wkc_offset = payload_bytes - EC_WKCSIZE;
+	const size_t index_offset = offsetof(ec_comt, index);
 	const size_t cmd_offset = offsetof(ec_comt, command);
 	const size_t position_offset = offsetof(ec_comt, ADP);
 	const size_t register_offset = offsetof(ec_comt, ADO);
@@ -130,7 +166,7 @@ static int match_frame(ecx_portt *port, uint8 idx, ssize_t received)
 	if (received < port->txbuflength[idx] ||
 	    sys_get_be16(ethernet + offsetof(ec_etherheadert, etype)) != ETH_P_ECAT ||
 	    sys_get_le16(payload) != EC_ECATTYPE + wkc_offset ||
-	    payload[offsetof(ec_comt, index)] != idx || payload[cmd_offset] != command ||
+	    payload[index_offset] != request[index_offset] || payload[cmd_offset] != command ||
 	    sys_get_le16(payload + offsetof(ec_comt, dlength)) !=
 		    sys_get_le16(request + offsetof(ec_comt, dlength)) ||
 	    (fixed_address && sys_get_le16(payload + position_offset) !=
@@ -153,14 +189,17 @@ static int64_t uptime_us(void)
 	return k_cyc_to_us_floor64(k_cycle_get_64());
 }
 
-static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline)
+static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_pdo_rx,
+		      bool poll_until_deadline)
 {
 	struct pdo_nic_timing *timing = OPENRT64_SOEM_TIMING ? port->pdo_timing : NULL;
+	unsigned int rejected = 0;
 	for (int64_t remaining = deadline - uptime_us(); remaining > 0;
 	     remaining = deadline - uptime_us()) {
-		/* Avoid a tick-aligned sleep inside the scheduled PDO receive budget. */
-		const bool short_wait = OPENRT64_SOEM_TIMING && remaining < USEC_PER_MSEC;
-		if (!short_wait) {
+		/* Short recovery and cyclic waits have no room for a tick-aligned socket wait. */
+		const bool poll_receive =
+			poll_until_deadline || (OPENRT64_SOEM_TIMING && remaining < USEC_PER_MSEC);
+		if (!poll_receive) {
 			const struct timespec wait = {
 				.tv_sec = remaining / USEC_PER_SEC,
 				.tv_nsec = (remaining % USEC_PER_SEC) * NSEC_PER_USEC,
@@ -182,7 +221,7 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline)
 			break;
 		}
 		if (received < 0) {
-			if (short_wait) {
+			if (poll_receive) {
 				k_busy_wait(10);
 			}
 			continue;
@@ -199,6 +238,10 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline)
 			return wkc;
 		}
 		++port->rejected_frames;
+		if (limit_pdo_rx && ++rejected == PDO_RX_FRAME_BUDGET) {
+			++port->pdo_rx_budget_exhaustions;
+			break;
+		}
 	}
 	return EC_NOFRAME;
 }
@@ -208,17 +251,19 @@ int ecx_waitinframe(ecx_portt *port, uint8 idx, int timeout)
 	if (port->rxbufstat[idx] != EC_BUF_TX) {
 		return EC_NOFRAME;
 	}
-	return wait_until(port, idx, uptime_us() + timeout);
+	return wait_until(port, idx, uptime_us() + timeout, true, timeout <= EC_TIMEOUTRET3);
 }
 
 int ecx_srconfirm(ecx_portt *port, uint8 idx, int timeout)
 {
 	const int64_t deadline = uptime_us() + timeout;
+	const bool poll_until_deadline = timeout <= EC_TIMEOUTRET3;
 	for (int64_t now = uptime_us(); now < deadline; now = uptime_us()) {
 		if (ecx_outframe_red(port, idx) < 0) {
 			break;
 		}
-		const int wkc = wait_until(port, idx, MIN(deadline, uptime_us() + EC_TIMEOUTRET));
+		const int wkc = wait_until(port, idx, MIN(deadline, uptime_us() + EC_TIMEOUTRET),
+					   false, poll_until_deadline);
 		if (wkc >= 0) {
 			return wkc;
 		}

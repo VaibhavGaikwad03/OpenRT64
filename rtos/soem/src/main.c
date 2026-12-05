@@ -9,7 +9,7 @@ enum {
 	LOSS_TIMEOUT_US = 80000,
 	UNTOUCHED = 0x5a5a,
 	PDO_EXPECTED_WKC = 3,
-	PDO_REPEATED_CYCLES = 24,
+	PDO_REPEATED_CYCLES = OPENRT64_SOEM_TIMING ? 24 : 256,
 	PDO_LOSS_LIMIT = 3,
 	PDO_SAFE_OUTPUT = 0,
 	PDO_SAFE_INPUT = 0xa5,
@@ -23,6 +23,7 @@ enum {
 	PDO_TIMING_SLOTS = 64,
 	PDO_OVERRUN_SLOT = 8,
 	PDO_OVERRUN_US = 2000,
+	PDO_REUSE_TEST_HOLDOFF_US = 2 * USEC_PER_SEC,
 };
 
 BUILD_ASSERT(!OPENRT64_SOEM_TIMING ||
@@ -176,18 +177,23 @@ static bool check_pdo_cycle(struct pdo_loop *loop, const char *name, uint8_t out
 			    int expected_wkc, uint8_t expected_raw, uint8_t expected_sample)
 {
 	const int timeout_us = expected_wkc == EC_NOFRAME ? LOSS_TIMEOUT_US : REPLY_TIMEOUT_US;
+	const unsigned int before = context.port.pdo_rx_budget_exhaustions;
+	const unsigned int reuse_before = context.port.pdo_reuse_deferrals;
 	const int64_t start = k_uptime_ticks();
 	const int wkc = run_pdo_cycle(loop, output, timeout_us);
 	const uint64_t elapsed_us = k_ticks_to_us_floor64(k_uptime_ticks() - start);
+	const bool budget_exhausted = context.port.pdo_rx_budget_exhaustions != before;
+	const bool reuse_deferred = context.port.pdo_reuse_deferrals != reuse_before;
 	const unsigned int raw = *context.slavelist[1].inputs;
 	const struct pdo_sample *sample = &loop->sample;
 	printk("SOEM pdo_%s working_counter=%d output=0x%02x raw_input=0x%02x "
-	       "sample=0x%02x fresh=%u elapsed_us=%llu\n",
+	       "sample=0x%02x fresh=%u elapsed_us=%llu rx_budget_exhausted=%u reuse_deferred=%u\n",
 	       name, wkc, (unsigned int)output, raw, (unsigned int)sample->value,
-	       (unsigned int)sample->fresh, (unsigned long long)elapsed_us);
+	       (unsigned int)sample->fresh, (unsigned long long)elapsed_us,
+	       (unsigned int)budget_exhausted, (unsigned int)reuse_deferred);
 	return wkc == expected_wkc && raw == expected_raw && sample->value == expected_sample &&
 	       sample->fresh == (expected_wkc == PDO_EXPECTED_WKC) &&
-	       (wkc != EC_NOFRAME || elapsed_us >= (uint64_t)timeout_us);
+	       (wkc != EC_NOFRAME || budget_exhausted || reuse_deferred || elapsed_us >= (uint64_t)timeout_us);
 }
 
 static int64_t monotonic_us(void)
@@ -343,10 +349,23 @@ static bool check_pdo_held(struct pdo_loop *loop, uint8_t output, uint8_t last_i
 }
 
 static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t first_output,
-			     uint8_t resumed_output, bool expect_recovery, int budget_us)
+			     uint8_t resumed_output, bool expect_recovery, int budget_us,
+			     unsigned int expected_rx_exhaustions)
 {
 	const uint8_t last_input = loop->sample.value;
+	const unsigned int rx_before = context.port.pdo_rx_budget_exhaustions;
+	const unsigned int rejected_before = context.port.rejected_frames;
 	if (!inhibit_pdo_after_losses(loop, name, first_output, resumed_output)) {
+		return false;
+	}
+	const unsigned int exhausted = context.port.pdo_rx_budget_exhaustions - rx_before;
+	const unsigned int rejected = context.port.rejected_frames - rejected_before;
+	if (expected_rx_exhaustions != 0U) {
+		printk("SOEM pdo_rx_budget exhausted=%u rejected_frames=%u frames_per_wait=%u\n",
+		       exhausted, rejected, PDO_RX_FRAME_BUDGET);
+	}
+	if (exhausted != expected_rx_exhaustions ||
+	    (exhausted != 0U && rejected != exhausted * PDO_RX_FRAME_BUDGET)) {
 		return false;
 	}
 	const bool recovered = recover_pdo(loop, budget_us, NULL);
@@ -364,6 +383,45 @@ static bool check_pdo_outage(struct pdo_loop *loop, const char *name, uint8_t fi
 	const uint8_t resumed_input = resumed_output ^ 0xa5;
 	return check_pdo_cycle(loop, "resumed", resumed_output, PDO_EXPECTED_WKC,
 			       resumed_input, resumed_input);
+}
+
+static bool check_pdo_reuse_holdoff(struct pdo_loop *loop)
+{
+	ecx_portt *const port = &context.port;
+	const uint64_t lab_holdoff = port->pdo_reuse_holdoff_cycles;
+	const unsigned int before = port->pdo_reuse_deferrals;
+	const uint8_t wire_index = port->next_pdo_wire_index;
+	const uint8_t resumed = 0x2b;
+	const uint8_t last_input = loop->sample.value;
+
+	/* Extend the quiet period for the functional test so the next index is still held. */
+	port->pdo_reuse_holdoff_cycles = k_us_to_cyc_ceil64(PDO_REUSE_TEST_HOLDOFF_US);
+	const bool held = inhibit_pdo_after_losses(loop, "reuse_holdoff", 0x21, resumed);
+	const unsigned int deferrals = port->pdo_reuse_deferrals - before;
+	const bool same_index = port->next_pdo_wire_index == wire_index;
+	printk("SOEM pdo_reuse_holdoff index=%u deferred=%u held=%u same_index=%u\n",
+	       (unsigned int)wire_index, deferrals, (unsigned int)held, (unsigned int)same_index);
+
+	const unsigned int expected_deferrals = PDO_LOSS_LIMIT + PDO_PRIME_ATTEMPTS;
+	const bool recovery_held = held && deferrals == PDO_LOSS_LIMIT && same_index &&
+				   !recover_pdo(loop, PDO_RECOVERY_BUDGET_US, NULL) &&
+				   check_pdo_held(loop, resumed, last_input) &&
+				   port->pdo_reuse_deferrals - before == expected_deferrals &&
+				   port->next_pdo_wire_index == wire_index;
+	printk("SOEM pdo_reuse_recovery_held held=%u total_deferred=%u\n",
+	       (unsigned int)recovery_held, port->pdo_reuse_deferrals - before);
+	bool recovered = false;
+	if (recovery_held) {
+		/* Wait outside PDO dispatch, then recover with the test holdoff still in force. */
+		k_sleep(K_USEC(PDO_REUSE_TEST_HOLDOFF_US));
+		recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US, NULL) &&
+			    !loop->sample.fresh && loop->sample.value == last_input &&
+			    check_pdo_cycle(loop, "resumed_after_reuse_holdoff", resumed, PDO_EXPECTED_WKC,
+					    resumed ^ 0xa5, resumed ^ 0xa5) &&
+			    port->pdo_reuse_deferrals - before == expected_deferrals;
+	}
+	port->pdo_reuse_holdoff_cycles = lab_holdoff;
+	return recovered;
 }
 
 static bool check_late_pdo_status(struct pdo_loop *loop)
@@ -582,11 +640,15 @@ static bool check_pdo(void)
 	const bool normal = check_pdo_cycle(&loop, "valid", 0x12, PDO_EXPECTED_WKC, 0xb7, 0xb7);
 	const bool loss = check_pdo_cycle(&loop, "lost", 0x27, EC_NOFRAME, 0xb7, 0xb7);
 	const bool partial = check_pdo_cycle(&loop, "low_wkc", 0x36, 2, 0xe1, 0xb7);
-	const bool recovery = check_pdo_cycle(&loop, "recovery", 0x48, PDO_EXPECTED_WKC, 0xed, 0xed);
+	const unsigned int rejected_before = context.port.rejected_frames;
+	const bool recovered = check_pdo_cycle(&loop, "recovery", 0x48, PDO_EXPECTED_WKC, 0xed, 0xed);
+	const unsigned int rejected = context.port.rejected_frames - rejected_before;
+	printk("SOEM pdo_rx_below_budget rejected_frames=%u recovered=%u\n", rejected, (unsigned int)recovered);
+	const bool recovery = recovered && rejected == PDO_RX_FRAME_BUDGET - 1;
 
 	unsigned int valid_cycles = 0;
 	for (unsigned int i = 0; i < PDO_REPEATED_CYCLES; ++i) {
-		const uint8_t output = 0x80 + i;
+		const uint8_t output = 0x80 + i % 0x80;
 		const int wkc = run_pdo_cycle(&loop, output, REPLY_TIMEOUT_US);
 		if (wkc == PDO_EXPECTED_WKC && loop.sample.fresh && loop.sample.value == (output ^ 0xa5)) {
 			++valid_cycles;
@@ -602,13 +664,14 @@ static bool check_pdo(void)
 		return normal && loss && partial && recovery && valid_cycles == PDO_REPEATED_CYCLES &&
 		       faults;
 	}
-	const bool watchdog = check_pdo_outage(&loop, "watchdog_loss", 0x31, 0x4b, true,
-					      REPLY_TIMEOUT_US);
+	const bool holdoff = valid_cycles == PDO_REPEATED_CYCLES && check_pdo_reuse_holdoff(&loop);
+	const bool watchdog = holdoff && check_pdo_outage(&loop, "watchdog_loss", 0x31, 0x4b, true,
+							 REPLY_TIMEOUT_US, 0);
 	const bool reply_loss = watchdog && check_pdo_outage(&loop, "reply_loss", 0x61, 0x6b, true,
-							   PDO_RECOVERY_BUDGET_US);
+						   PDO_RECOVERY_BUDGET_US, PDO_LOSS_LIMIT);
 	const bool late_status = reply_loss && check_late_pdo_status(&loop);
 	const bool blocked = late_status && check_pdo_outage(&loop, "prime_loss", 0x71, 0x7b, false,
-							    REPLY_TIMEOUT_US);
+						    REPLY_TIMEOUT_US, 0);
 	return normal && loss && partial && recovery && valid_cycles == PDO_REPEATED_CYCLES &&
 	       blocked;
 }
