@@ -5,6 +5,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <soem/ec_type.h>
+#if OPENRT64_SOEM_TX_TRACE
+#include "e1000_tx_trace.h"
+#endif
 
 enum {
 	PDO_RX_FRAME_BUDGET = 4,
@@ -21,6 +24,9 @@ struct pdo_nic_timing {
 	int64_t receive_cycles;
 	unsigned int send_attempts;
 	bool send_cutoff;
+#if OPENRT64_SOEM_TX_TRACE
+	int64_t tx_cycles[OPENRT64_TX_POINT_COUNT];
+#endif
 };
 
 typedef struct {

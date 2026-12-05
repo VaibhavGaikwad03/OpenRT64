@@ -197,6 +197,8 @@ def main():
                         help=f"CPU load workers per SOEM timing boot (0 to {max_workers})")
     parser.add_argument("--soem-host-trace", action="store_true",
                         help="record Windows thread counters and loopback timestamps")
+    parser.add_argument("--soem-tx-trace", action="store_true",
+                        help="record guest e1000 transmit stages in a separate timing build")
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
@@ -218,6 +220,8 @@ def main():
         parser.error("--soem-load-workers requires --target soem-timing")
     if args.soem_host_trace and args.target != "soem-timing":
         parser.error("--soem-host-trace requires --target soem-timing")
+    if args.soem_tx_trace and args.target != "soem-timing":
+        parser.error("--soem-tx-trace requires --target soem-timing")
     if " " in str(LAB):
         parser.error("Set OPENRT64_LAB_DIR to a lab directory without spaces and run setup.ps1 there. "
                      "The pinned Zephyr compiler flags use unquoted paths inside the lab.")
@@ -259,10 +263,13 @@ def main():
             name += "-sleep"
         if args.soem_warmup:
             name += "-warmup"
+        if args.soem_tx_trace:
+            name += "-tx"
         build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
                       f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
                       f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
                       f"-DOPENRT64_SOEM_WARMUP={'ON' if args.soem_warmup else 'OFF'}",
+                      f"-DOPENRT64_SOEM_TX_TRACE={'ON' if args.soem_tx_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
         if fast:
             build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")

@@ -444,6 +444,38 @@ Three WHPX UDP functional boots passed, including rejection of the previous boot
 
 The paired runs, serial logs and audits are under `logs/soem-loopback-comparison` in the lab directory. The host-traced guest logs and their sidecars are named `soem-timing-whpx-{tcp,udp}-host-01.*` in the parent `logs` directory.
 
+#### Guest e1000 transmit stages
+
+The `--soem-tx-trace` timing build instruments a copy of Zephyr's e1000 source in the build directory. It records the driver's entry, the transmit descriptor tail register (TDT) write and return, and the driver's observation of descriptor status. The lab uses one CPU and inline transmit processing, so those four checkpoints fall within the caller's existing `sendto` interval. The `PDO TX` offsets are relative to send entry, and each `-1` denotes an unreached checkpoint. The analyzer verifies their order and bounds and reports the resulting durations before, within and after the driver.
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+$common = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whpx', '--soem-transport', 'udp')
+& $py .\tools\qemu\run.py @common --soem-period-us 100 --repeat 5
+& $py .\tools\qemu\run.py @common --soem-period-us 100 --repeat 5 --soem-tx-trace
+& $py .\tools\qemu\run.py @common --repeat 3 --soem-tx-trace
+& $py .\tools\qemu\run.py @common --repeat 3
+Get-ChildItem -LiteralPath (Join-Path $lab 'logs') -Filter 'soem-timing*-tx-whpx-udp-??.log' | ForEach-Object {
+    & $py .\tools\qemu\correlate_pdo.py $_.FullName
+}
+```
+
+On 5 December 2026, five WHPX UDP boots per build captured both 100 µs phases. The uninstrumented and instrumented builds each delivered 0/320 fresh nominal samples. Median first-slot `sendto` time was 91.6 µs without the probes and 115.2 µs with them. The measured first-slot intervals with guest probes were as follows.
+
+| Interval within `sendto` | Median across five first nominal sends |
+| --- | ---: |
+| Before e1000 driver entry | 60.0 µs |
+| Driver entry to TDT write checkpoint | 6.8 µs |
+| Across the TDT write | 34.4 µs |
+| TDT return to observed descriptor status | 6.7 µs |
+| Descriptor status to `sendto` return | 7.3 µs |
+
+The first e1000 TDT write checkpoint fell before the 80 µs receive cutoff in two of five instrumented boots. The checkpoint after the write fell beyond that cutoff in all five. The largest measured intervals were before driver entry and across the register write. The former includes socket and networking work such as packet allocation and copying. The latter spans the register access and can include hypervisor and scheduling delays. The minimum interval of two consecutive HPET reads ranged from 5.8 to 9.8 µs across the instrumented 100 µs phases. Each checkpoint adds clock-read overhead, and the read before checking descriptor status can give the device more time to complete. These probes locate where elapsed time accumulated in the instrumented build. Measuring the underlying MMIO service time and descriptor wait separately requires lower-overhead probes.
+
+At 1 ms, all three uninstrumented WHPX boots captured both phases with 179/192 fresh nominal samples. Two of three initial instrumented boots captured both phases with 97/128 fresh nominal samples. The incomplete boot timed out after the Zephyr boot banner and before reporting EtherCAT results. All three instrumented retry boots captured both phases with 192/192 fresh nominal samples, and one met both timing goals. A separate instrumented 1 ms TCG boot captured both phases and met both nominal goals. The comparison uses the emulated lab link. Physical cycle timing remains open.
+
+The analyzer checked 2,432 slots across 19 complete boots, including 22 instrumented phases. Two functional WHPX UDP boots and the default raw Ethernet check passed. The generator and analyzer rejected missing or duplicate driver anchors and malformed transmit traces. The serial captures and audits are under `logs/soem-e1000-transmit` in the lab directory.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

@@ -17,6 +17,8 @@ Add `--soem-host-trace` to a SOEM timing run to collect Windows thread-cycle sam
 
 Use `--soem-transport tcp` or `--soem-transport udp` with `--target soem` or `--target soem-timing` to compare the host loopback links while keeping the emulated e1000 and guest image the same. Explicit selections add `-tcp` or `-udp` to the capture name. The default remains TCP with its original capture names. [Loopback comparison](COMPONENT_LAB.md#tcp-and-udp-loopback-comparison)
 
+Add `--soem-tx-trace` to `--target soem-timing` to measure the guest's e1000 transmit path. The separate `-tx` build adds guest clock reads and writes a `PDO TX` record for each slot. Use `tools/qemu/correlate_pdo.py` to audit and summarize these records. Run without this option for timing comparisons without the extra guest probes. [Guest transmit stages](COMPONENT_LAB.md#guest-e1000-transmit-stages)
+
 ## Live IVSHMEM control lab
 
 The launcher uses the normal Zephyr SDK and a separate Windows QEMU build with user networking. It boots Alpine 3.24.4 in RAM, installs QEMU and the C compiler inside Alpine, then runs the IVSHMEM-enabled Zephyr guest under Linux QEMU. The Windows QEMU 11.1.0 build used for UEFI preflight has the required network backend. The SDK's bundled Windows QEMU 10.0.2 lacks that backend. [Windows QEMU build and prior preflight](WINDOWS_HOSTED_LAB.md#xen-uefi-and-tpm-preflight-on-the-second-workstation)

@@ -16,6 +16,18 @@ enum { MIN_FRAME_BYTES = 60 };
 
 BUILD_ASSERT(EC_MAXBUF < UINT8_MAX, "PDO wire indexes require space above the SOEM buffer indexes");
 
+#if OPENRT64_SOEM_TX_TRACE
+/* In this lab configuration the Ethernet callback runs inline on the sending thread. */
+static struct pdo_nic_timing *active_tx_trace;
+
+void openrt64_e1000_tx_mark(enum openrt64_tx_point point)
+{
+	if (active_tx_trace) {
+		active_tx_trace->tx_cycles[point] = k_cycle_get_64();
+	}
+}
+#endif
+
 static struct sockaddr_ll packet_address(int ifindex)
 {
 	return (struct sockaddr_ll) {
@@ -198,6 +210,12 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 		datagram[index_offset] = wire_index;
 		port->next_pdo_wire_index = wire_index == UINT8_MAX ? EC_MAXBUF : wire_index + 1U;
 	}
+#if OPENRT64_SOEM_TX_TRACE
+	active_tx_trace = timing && timing->slot_cutoff_us > 0 ? timing : NULL;
+	if (active_tx_trace) {
+		memset(active_tx_trace->tx_cycles, 0, sizeof(active_tx_trace->tx_cycles));
+	}
+#endif
 	const ssize_t sent = zsock_sendto(port->socket, frame, wire_bytes, ZSOCK_MSG_DONTWAIT,
 					 (const struct sockaddr *)&link, sizeof(link));
 	if (timing || wire_index >= EC_MAXBUF) {
@@ -210,6 +228,9 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 			port->pdo_last_tx_cycles[wire_index - EC_MAXBUF] = finished;
 		}
 	}
+#if OPENRT64_SOEM_TX_TRACE
+	active_tx_trace = NULL;
+#endif
 	if (sent != (ssize_t)wire_bytes) {
 		return -1;
 	}

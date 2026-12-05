@@ -604,6 +604,24 @@ static int64_t cycle_error_ns(int64_t cycles)
 	return cycles < 0 ? -nanoseconds : nanoseconds;
 }
 
+#if OPENRT64_SOEM_TX_TRACE
+static int64_t min_clock_read_pair_ns(void)
+{
+	int64_t minimum = INT64_MAX;
+	for (unsigned int i = 0; i < 16; ++i) {
+		const int64_t before = k_cycle_get_64();
+		const int64_t after = k_cycle_get_64();
+		minimum = MIN(minimum, after - before);
+	}
+	return cycle_error_ns(minimum);
+}
+
+static long long tx_offset_ns(const struct pdo_nic_timing *nic, enum openrt64_tx_point point)
+{
+	return nic->tx_cycles[point] ? cycle_error_ns(nic->tx_cycles[point] - nic->send_start_cycles) : -1;
+}
+#endif
+
 static void measure_pdo_slot(struct pdo_loop *loop, struct pdo_slot *sample, int64_t deadline,
 			    uint8_t output, bool overrun)
 {
@@ -663,6 +681,9 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	const uint8_t first_output = inject_faults ? 0x80 : 0x20;
 	const int64_t cycles_per_tick = sys_clock_hw_cycles_per_sec() / CONFIG_SYS_CLOCK_TICKS_PER_SEC;
 	const int64_t period_cycles = PDO_PERIOD_TICKS * cycles_per_tick;
+#if OPENRT64_SOEM_TX_TRACE
+	const int64_t clock_read_pair_ns = min_clock_read_pair_ns();
+#endif
 	const int64_t epoch = k_uptime_ticks() + 2 * PDO_PERIOD_TICKS;
 
 	/* Like the periodic lab, keep the release grid fixed and never replay expired slots. */
@@ -711,6 +732,10 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
 	const bool recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US, name);
 
+#if OPENRT64_SOEM_TX_TRACE
+	printk("PDO TX_CLOCK %s read_pair_min_ns=%lld\n", name, (long long)clock_read_pair_ns);
+#endif
+
 	const char *actions[] = { "exchange", "early", "skipped", "inhibited", "no_budget" };
 	unsigned int fresh = 0, late = 0, skipped = 0, early = 0, inhibited = 0, bad_payload = 0;
 	unsigned int no_frame = 0, wrong_wkc = 0, no_budget = 0;
@@ -742,6 +767,12 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 			cycle_error_ns(nic->receive_cycles - nic->send_end_cycles) : -1),
 		       (long long)(nic->receive_cycles ?
 			cycle_error_ns(entry->finish_cycles - nic->receive_cycles) : -1));
+#if OPENRT64_SOEM_TX_TRACE
+		printk("PDO TX %s slot=%u driver_ns=%lld tdt_ns=%lld tdt_return_ns=%lld desc_status_ns=%lld\n",
+		       name, i, tx_offset_ns(nic, OPENRT64_TX_DRIVER_ENTRY),
+		       tx_offset_ns(nic, OPENRT64_TX_TDT_WRITE), tx_offset_ns(nic, OPENRT64_TX_TDT_RETURN),
+		       tx_offset_ns(nic, OPENRT64_TX_DESC_STATUS));
+#endif
 		fresh += entry->fresh;
 		late += expired;
 		skipped += entry->action == PDO_SKIPPED;

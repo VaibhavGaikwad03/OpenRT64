@@ -1,10 +1,11 @@
-"""Align the SOEM timing guest and Windows host traces within packet timing bounds."""
+"""Audit SOEM guest timing and align Windows host traces within packet timing bounds."""
 # SPDX-License-Identifier: MIT
 
 import argparse
 from itertools import groupby, pairwise
 import json
 from pathlib import Path
+from statistics import median
 
 from ethercat_slave import ALSTAT, FPRD
 
@@ -64,6 +65,37 @@ def slots_for(lines, phase):
 def read_sidecar(log, extension, default):
     path = log.with_suffix(extension)
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+
+def describe_tx_stages(lines, phase, slots):
+    rows = phase_rows(lines, "TX", phase)
+    clock = phase_rows(lines, "TX_CLOCK", phase)
+    if not rows and not clock:
+        return
+    if (len(clock) != 1 or int(clock[0]["read_pair_min_ns"]) <= 0 or len(slots) != 64 or
+            [int(row["slot"]) for row in rows] != list(slots)):
+        raise ValueError(f"Incomplete or unordered {phase} e1000 transmit trace.")
+
+    names = ("pre_driver", "driver_prepare", "tdt_write", "status_wait", "send_return")
+    completed = {}
+    sends = 0
+    for slot, row in zip(slots, rows):
+        send_ns = int(slots[slot]["send_ns"])
+        sends += send_ns >= 0
+        marks = [int(row[key]) for key in ("driver_ns", "tdt_ns", "tdt_return_ns", "desc_status_ns")]
+        seen = [mark for mark in marks if mark >= 0]
+        if (marks != seen + [-1] * (len(marks) - len(seen)) or
+                seen != sorted(seen) or any(mark > send_ns for mark in seen)):
+            raise ValueError(f"{phase} slot {slot} has invalid e1000 transmit timestamps.")
+        if len(seen) == len(marks):
+            completed[slot] = [end - start for start, end in pairwise([0, *seen, send_ns])]
+
+    print(f"  e1000 complete={len(completed)}/{sends} hpet_read_pair_min_ns={clock[0]['read_pair_min_ns']}")
+    if completed:
+        medians = [median(stage) for stage in zip(*completed.values())]
+        print("    medians_ns " + " ".join(f"{name}={value:g}" for name, value in zip(names, medians)))
+    if 0 in completed:
+        print("    first_slot_ns " + " ".join(f"{name}={value}" for name, value in zip(names, completed[0])))
 
 
 def clock_bounds(slots, fixture):
@@ -196,13 +228,14 @@ def analyze(log):
             source = other
         width = f"{(bounds[1]-bounds[0]) / 1e6:.3f}ms" if bounds else "unresolved"
         print(f"  {phase} anchors={anchors} offset_width={width} alignment={source if bounds else 'unresolved'}")
+        describe_tx_stages(lines, phase, slots)
         describe_slot(slots, fixture, bounds, counters)
         describe_recovery(lines, phase, phase_wire, bounds, counters)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("logs", type=Path, nargs="+", help="guest serial logs with adjacent host sidecars")
+    parser.add_argument("logs", type=Path, nargs="+", help="guest serial logs with optional host sidecars")
     for logfile in parser.parse_args().logs:
         try:
             analyze(logfile)
