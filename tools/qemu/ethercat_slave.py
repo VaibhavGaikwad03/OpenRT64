@@ -20,7 +20,7 @@ WATCHDOG_MISSED_OUTPUTS = 2
 STATION = 0x1001
 EEPROM_IDENTITY = {0x08: 0x00005264, 0x0A: 0x00000064, 0x0C: 0x00010002, 0x0E: 0x12345678}
 OUTPUT_RAM, INPUT_RAM = 0x1000, 0x1100
-PDO_CHANNEL = struct.Struct("<BQ")
+PDO_CHANNEL = struct.Struct("<BQQ")
 PDO_CHANNEL_BYTES = PDO_CHANNEL.size
 PDO_BYTES = 2 * PDO_CHANNEL_BYTES
 OUTPUT_SM = struct.pack("<HHBBBB", OUTPUT_RAM, PDO_CHANNEL_BYTES, 0x64, 0, 1, 0)
@@ -32,10 +32,11 @@ def sii_category(kind, data):
 
 
 def sii_pdo(index, sync_manager, entry):
-    header = struct.pack("<HBBBBH", index, 2, sync_manager, 0, 0, 0)
+    header = struct.pack("<HBBBBH", index, 3, sync_manager, 0, 0, 0)
     value = struct.pack("<HBBBBH", entry, 1, 0, 0x05, 8, 0)  # UNSIGNED8
-    sequence = struct.pack("<HBBBBH", entry, 2, 0, 0x1B, 64, 0)  # UNSIGNED64
-    return header + value + sequence
+    session = struct.pack("<HBBBBH", entry, 2, 0, 0x1B, 64, 0)  # UNSIGNED64
+    sequence = struct.pack("<HBBBBH", entry, 3, 0, 0x1B, 64, 0)
+    return header + value + session + sequence
 
 
 # SII words 0x40 onward. The SM records also supply the physical addresses.
@@ -117,6 +118,7 @@ class SyntheticSlave:
         self.primed = False
         self.output = SAFE_OUTPUT
         self.missed_outputs = 0
+        self.pdo_session = None
         self.pdo_sequence = 0
         self.pdo_input = None
         self.safe_pdo_input = None
@@ -158,7 +160,11 @@ class SyntheticSlave:
         if ((request.command, request.position, request.register, len(request.data)) != (LRW, 0, 0, PDO_BYTES) or
                 not ready):
             raise RuntimeError(f"Unexpected PDO datagram in state {self.state}: {request.frame.hex()}.")
-        output, sequence = PDO_CHANNEL.unpack_from(request.data)
+        output, session, sequence = PDO_CHANNEL.unpack_from(request.data)
+        if self.pdo_session is None and session != 0:
+            self.pdo_session = session
+        if session != self.pdo_session:
+            raise RuntimeError("The PDO boot session changed or was missing.")
         if sequence <= self.pdo_sequence:
             raise RuntimeError(f"PDO sequence did not advance from {self.pdo_sequence} to {sequence}.")
         self.pdo_sequence = sequence
@@ -169,7 +175,7 @@ class SyntheticSlave:
         else:
             self.output = output
             self.missed_outputs = 0
-        self.pdo_input = PDO_CHANNEL.pack(self.output ^ 0xa5, sequence)
+        self.pdo_input = PDO_CHANNEL.pack(self.output ^ 0xa5, session, sequence)
         if self.output == SAFE_OUTPUT:
             self.safe_pdo_input = self.pdo_input
         return request.data[:PDO_CHANNEL_BYTES] + self.pdo_input

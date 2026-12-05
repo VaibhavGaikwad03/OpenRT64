@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include <cpuid.h>
 #include <errno.h>
 #include <soem/soem.h>
 #include <zephyr/kernel.h>
@@ -11,12 +12,15 @@ enum {
 	LOSS_TIMEOUT_US = 80000,
 	UNTOUCHED = 0x5a5a,
 	PDO_EXPECTED_WKC = 3,
-	PDO_CHANNEL_BYTES = 1 + sizeof(uint64_t),
+	PDO_SESSION_OFFSET = 1,
+	PDO_SEQUENCE_OFFSET = PDO_SESSION_OFFSET + sizeof(uint64_t),
+	PDO_CHANNEL_BYTES = PDO_SEQUENCE_OFFSET + sizeof(uint64_t),
 	PDO_REPEATED_CYCLES = OPENRT64_SOEM_TIMING ? 24 : 256,
 	PDO_LOSS_LIMIT = 3,
 	PDO_SAFE_OUTPUT = 0,
 	PDO_SAFE_INPUT = 0xa5,
 	PDO_PRIME_ATTEMPTS = 2,
+	PDO_SESSION_ATTEMPTS = 10,
 	AL_SM_WATCHDOG = 0x001b,
 	PDO_PERIOD_US = 1000,
 	PDO_PERIOD_TICKS = CONFIG_SYS_CLOCK_TICKS_PER_SEC * PDO_PERIOD_US / USEC_PER_SEC,
@@ -35,9 +39,11 @@ BUILD_ASSERT(!OPENRT64_SOEM_TIMING ||
 	      (CONFIG_SYS_CLOCK_TICKS_PER_SEC * PDO_PERIOD_US) % USEC_PER_SEC == 0));
 
 static ecx_contextt context;
-/* Each direction has one value byte followed by a little-endian sequence. */
+/* Each direction has a value byte, a boot session and a sequence in little-endian order. */
 static uint8_t io_map[2 * PDO_CHANNEL_BYTES];
+static uint64_t pdo_session;
 static uint64_t pdo_sequence;
+static unsigned int pdo_session_mismatches;
 static unsigned int pdo_sequence_mismatches;
 
 struct pdo_sample {
@@ -142,20 +148,42 @@ static bool request_slave_state(const char *name, uint16_t request, uint16_t exp
 	return check_slave_state(name, expected) && wkc == 1;
 }
 
+static bool initialize_pdo_session(void)
+{
+	unsigned int eax, ebx, ecx, edx;
+	if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & bit_RDRND)) {
+		return false;
+	}
+	for (unsigned int attempt = 0; attempt < PDO_SESSION_ATTEMPTS; ++attempt) {
+		uint64_t session;
+		unsigned char ready;
+		/* QEMU exposes RDRAND when the lab CPU model enables it. */
+		__asm__ volatile("rdrand %0; setc %1" : "=r"(session), "=qm"(ready) : : "cc");
+		if (ready && session != 0) {
+			pdo_session = session;
+			return true;
+		}
+	}
+	return false;
+}
+
 static int exchange_pdo(struct pdo_sample *sample, uint8_t output, int timeout_us)
 {
 	const ec_slavet *slave = &context.slavelist[1];
 	sample->fresh = false;
-	if (pdo_sequence == UINT64_MAX) {
+	if (pdo_session == 0 || pdo_sequence == UINT64_MAX) {
 		return EC_NOFRAME;
 	}
 	const uint64_t sequence = ++pdo_sequence;
 	*slave->outputs = output;
-	sys_put_le64(sequence, slave->outputs + 1);
+	sys_put_le64(pdo_session, slave->outputs + PDO_SESSION_OFFSET);
+	sys_put_le64(sequence, slave->outputs + PDO_SEQUENCE_OFFSET);
 	const int sent = ecx_send_processdata(&context);
 	const int wkc = ecx_receive_processdata(&context, timeout_us);
 	if (sent > 0 && wkc == PDO_EXPECTED_WKC) {
-		if (sys_get_le64(slave->inputs + 1) == sequence) {
+		if (sys_get_le64(slave->inputs + PDO_SESSION_OFFSET) != pdo_session) {
+			++pdo_session_mismatches;
+		} else if (sys_get_le64(slave->inputs + PDO_SEQUENCE_OFFSET) == sequence) {
 			sample->value = *slave->inputs;
 			sample->fresh = true;
 		} else {
@@ -712,6 +740,22 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	return recovered && bad_payload == 0;
 }
 
+static bool prime_pdo_on_startup(struct pdo_sample *sample)
+{
+	const unsigned int before = pdo_session_mismatches;
+	for (unsigned int attempt = 1; attempt <= PDO_PRIME_ATTEMPTS; ++attempt) {
+		const int wkc = exchange_pdo(sample, PDO_SAFE_OUTPUT, REPLY_TIMEOUT_US);
+		const bool ready = sample->fresh && sample->value == PDO_SAFE_INPUT;
+		printk("SOEM pdo_startup_prime attempt=%u working_counter=%d fresh=%u stale_session=%u ready=%u\n",
+		       attempt, wkc, (unsigned int)sample->fresh, pdo_session_mismatches - before,
+		       (unsigned int)ready);
+		if (ready) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool check_pdo(void)
 {
 	const int size = ecx_config_map_group(&context, io_map, 0);
@@ -729,12 +773,12 @@ static bool check_pdo(void)
 		return false;
 	}
 
-	struct pdo_loop loop = { 0 };
-	if (!check_pdo_cycle(&loop, "prime", PDO_SAFE_OUTPUT, PDO_EXPECTED_WKC,
-			     PDO_SAFE_INPUT, PDO_SAFE_INPUT) ||
+	struct pdo_loop loop = { .output_inhibited = true };
+	if (!prime_pdo_on_startup(&loop.sample) ||
 	    !request_slave_state("operational", EC_STATE_OPERATIONAL, EC_STATE_OPERATIONAL)) {
 		return false;
 	}
+	loop.output_inhibited = false;
 
 	const bool normal = check_pdo_cycle(&loop, "valid", 0x12, PDO_EXPECTED_WKC, 0xb7, 0xb7);
 	const bool loss = check_pdo_cycle(&loop, "lost", 0x27, EC_NOFRAME, 0xb7, 0xb7);
@@ -790,6 +834,10 @@ static bool check_no_slave(void)
 
 static bool test_soem(void)
 {
+	if (!initialize_pdo_session()) {
+		printk("SOEM could not obtain a PDO boot session from RDRAND\n");
+		return false;
+	}
 	if (!ecx_init(&context, "default") || context.mbxpool.mbxmutex == NULL) {
 		printk("SOEM could not initialize the lab interface\n");
 		ecx_close(&context);

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from control import receive_exact
 from ethercat_slave import (ACK, ALCTL, ALSTAT, AL_SM_WATCHDOG, BWR, BRD, DLALIAS, FPRD, FPWR, INIT, LRW,
-                            OP, PDO_BYTES, PDO_CHANNEL_BYTES, SAFE_OP, SAFE_OUTPUT, TYPE,
+                            OP, PDO_BYTES, PDO_CHANNEL, PDO_CHANNEL_BYTES, SAFE_OP, SAFE_OUTPUT, TYPE,
                             WATCHDOG_MISSED_OUTPUTS, Datagram, SyntheticSlave)
 
 PDO_RX_FRAME_BUDGET = 4
@@ -78,7 +78,7 @@ def next_transaction(peer, previous, used_indices, retry_reply=None):
         return request
 
 
-def exchange_soem(peer, *, timing=False, fixture_log=None):
+def exchange_soem(peer, *, timing=False, fixture_log=None, previous_boot_prime=None):
     first = receive_request(peer)
     used_indices = {first[17]}
     reply = status_reply(first, 2, 1)
@@ -94,7 +94,8 @@ def exchange_soem(peer, *, timing=False, fixture_log=None):
     send_frame(peer, status_reply(recovery, 4, 2))
     slave = SyntheticSlave()
     previous = exchange_discovery(peer, slave, recovery)
-    previous = exchange_pdo(peer, slave, previous, repeated_cycles=24 if timing else 256)
+    previous, startup_prime = exchange_pdo(peer, slave, previous, repeated_cycles=24 if timing else 256,
+                                           previous_boot_prime=previous_boot_prime)
     fixture_trace = []
     try:
         if timing:
@@ -117,6 +118,7 @@ def exchange_soem(peer, *, timing=False, fixture_log=None):
         if row["slot"] is not None and row["sent_ns"] is not None:
             turnaround_ns = row["sent_ns"] - row["received_ns"]
             print(f"PDO FIXTURE {row['phase']} slot={row['slot']} turnaround_ns={turnaround_ns}")
+    return startup_prime
 
 
 def exchange_discovery(peer, slave, previous):
@@ -151,11 +153,13 @@ def pdo_with_input_value(data, value):
     return data[:PDO_CHANNEL_BYTES] + bytes((value,)) + data[PDO_CHANNEL_BYTES + 1:]
 
 
-def exchange_pdo(peer, slave, previous, *, repeated_cycles):
+def exchange_pdo(peer, slave, previous, *, repeated_cycles, previous_boot_prime):
     # SAFE-OP priming, then OP success, reply loss, low WKC and recovery.
     commands = (0x00, 0x12, 0x27, 0x36, 0x48, *(0x80 + cycle % 0x80 for cycle in range(repeated_cycles)))
     cycle = 0
     dropped = None
+    startup_prime = None
+    stale_prime_sent = False
     for _ in range(512):
         frame = receive_frame(peer)
         if frame == previous:
@@ -163,16 +167,28 @@ def exchange_pdo(peer, slave, previous, *, repeated_cycles):
         previous = frame
         request = Datagram.parse(frame)
         if request.command != LRW:
+            if stale_prime_sent and cycle == 0:
+                raise RuntimeError("The guest left startup priming after receiving the previous boot's sample.")
             if request.index >= PDO_WIRE_INDEX_FIRST:
                 raise RuntimeError(f"Control datagram used PDO wire index {request.index}.")
             send_frame(peer, slave.exchange(request))
             continue
-        expected_index = PDO_WIRE_INDEX_FIRST + cycle % PDO_WIRE_INDEX_COUNT
+        expected_index = PDO_WIRE_INDEX_FIRST + (cycle + stale_prime_sent) % PDO_WIRE_INDEX_COUNT
         if request.index != expected_index:
             raise RuntimeError(f"PDO cycle {cycle} expected wire index {expected_index}, got {request.index}.")
         data = slave.process_data(request)
         if data[0] != commands[cycle]:
             raise RuntimeError(f"PDO cycle {cycle} expected output 0x{commands[cycle]:02x}, got 0x{data[0]:02x}.")
+        if cycle == 0 and startup_prime is None:
+            startup_prime = data[PDO_CHANNEL_BYTES:]
+            if previous_boot_prime is not None:
+                value, session, sequence = PDO_CHANNEL.unpack(startup_prime)
+                old_value, old_session, old_sequence = PDO_CHANNEL.unpack(previous_boot_prime)
+                if value != old_value or sequence != old_sequence or session == old_session:
+                    raise RuntimeError("Consecutive boot primes must differ only in their boot session.")
+                send_frame(peer, request.reply(data[:PDO_CHANNEL_BYTES] + previous_boot_prime, 3))
+                stale_prime_sent = True
+                continue
         if cycle == 2:
             dropped = request.reply(data, 3)
         elif cycle == 3:
@@ -188,11 +204,15 @@ def exchange_pdo(peer, slave, previous, *, repeated_cycles):
                 send_frame(peer, reply)
         cycle += 1
         if cycle == len(commands):
-            print(f"SOEM fixture verified {cycle} PDO outputs, withheld one reply, returned WKC 2, "
+            if stale_prime_sent:
+                print("SOEM fixture verified a previous-boot prime was ignored and zero output was retried.",
+                      flush=True)
+            frames = cycle + stale_prime_sent
+            print(f"SOEM fixture verified {frames} PDO outputs, withheld one reply, returned WKC 2, "
                   f"and injected late and wrong-address LRW replies.", flush=True)
-            print(f"SOEM fixture PDO wire indexes distinct={min(cycle, PDO_WIRE_INDEX_COUNT)} "
-                  f"wraps={(cycle - 1) // PDO_WIRE_INDEX_COUNT} frames={cycle}.", flush=True)
-            return previous
+            print(f"SOEM fixture PDO wire indexes distinct={min(frames, PDO_WIRE_INDEX_COUNT)} "
+                  f"wraps={(frames - 1) // PDO_WIRE_INDEX_COUNT} frames={frames}.", flush=True)
+            return previous, startup_prime
     raise RuntimeError(f"PDO exchange stopped after {cycle} cycles.")
 
 
@@ -492,7 +512,7 @@ def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None):
                             Path(__file__).with_name("host_thread_trace.py"),
                             str(process.pid), str(threading.get_native_id()), thread_log,
                         ])
-                    exchange(peer)
+                    result = exchange(peer)
                     code = process.wait(timeout=10)
             finally:
                 if process.poll() is None:
@@ -512,3 +532,4 @@ def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None):
     print(output, end="", flush=True)
     if code != pass_status or output.splitlines().count(marker) != 1:
         raise RuntimeError(f"Unexpected Ethernet test result ({code}). See {log}")
+    return result

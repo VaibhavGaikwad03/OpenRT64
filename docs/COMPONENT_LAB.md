@@ -305,7 +305,7 @@ The raw Ethernet check passed. All three scheduled PDO regression boots captured
 
 ### PDO application sample sequence
 
-The QEMU fixture now maps nine bytes in each direction in one logical read/write datagram. Each direction has a value byte followed by a 64-bit little-endian sequence. The guest assigns a new sequence to each attempted exchange and preserves it across a warm socket reopen. The fixture records that sequence with the input it produces. Zephyr publishes the input as fresh only when SOEM reports working counter 3 and the returned sample sequence equals the request sequence. An old sequence counts as a missed application cycle. After three misses Zephyr inhibits application output and retains the last accepted value marked stale. Zero-output recovery in SAFE-OP and OP also requires a matching sequence.
+The initial sequence-only fixture mapped nine bytes in each direction in one logical read/write datagram. Each direction had a value byte followed by a 64-bit little-endian sequence. The guest assigns a new sequence to each attempted exchange and preserves it across a warm socket reopen. The fixture records that sequence with the input it produces. Zephyr publishes the input as fresh only when SOEM reports working counter 3 and the returned sample sequence equals the request sequence. An old sequence counts as a missed application cycle. After three misses Zephyr inhibits application output and retains the last accepted value marked stale. Zero-output recovery in SAFE-OP and OP also requires a matching sequence.
 
 The functional test supplies cached input samples in three consecutive OP exchanges with working counter 3. It then supplies a cached zero-output sample for the first SAFE-OP prime with the same working counter and the correct safe input value. The guest must keep the application sample stale, qualify a fresh zero-output sample in SAFE-OP and OP, and accept a new application sample only after recovery. Run `--target soem --clean --repeat 10` from the repo root.
 
@@ -313,7 +313,19 @@ On 5 December 2026 all ten clean-build functional QEMU boots passed. Zephyr coun
 
 The raw Ethernet regression passed. All three scheduled PDO boots produced valid traces and delivered 64 fresh nominal samples per boot before the deadline. Two nominal runs met the emulated jitter goal. The third measured 10.2 µs against the 10 µs target. See `logs/soem-pdo-sample-sequence-ethernet.log` and `logs/soem-pdo-sample-sequence-timing.log` under the lab directory.
 
-This layout is specific to the simulated slave. A target device needs a compatible PDO mapping and firmware that associates the sequence with its actual sample. Sequences start again with a new guest boot. Target response lifetime and the startup behavior across a full restart still require qualification.
+### PDO freshness after a full guest restart
+
+The simulated PDO mapping now uses 17 bytes in each direction. A value byte is followed by a 64-bit boot identifier and a 64-bit sequence, both little-endian. The x86 lab guest obtains a nonzero identifier from RDRAND before starting EtherCAT. It stops if the CPU lacks RDRAND or none of ten attempts produces an identifier. Each exchange checks the working counter and both returned fields before marking the input fresh. Warm socket reopen retains both fields, and a fresh guest boot starts its sequence again with a new random identifier.
+
+Startup makes up to two zero-output attempts in SAFE-OP. The guest waits for a fresh safe sample before requesting OP, then verifies OP before sending application outputs. To exercise the boot boundary, `--target soem --repeat 10` saves the first simulated SAFE-OP input from each boot and supplies it to the next boot. The fixture uses the current wire index and WKC 3. The sample value and sequence match the current first prime, and the boot identifier differs. The fixture checks that the next request still carries zero output and that no OP request precedes the fresh sample.
+
+On 5 December 2026, all ten consecutive boots passed on rerun. The first established the baseline, and each of the next nine rejected the previous boot's input with WKC 3 and then accepted a fresh zero-output sample. The 256 cyclic samples per boot and the existing reuse holdoff, warm socket reopen, watchdog and reply-budget cases also passed. An earlier boot stopped during the reuse-holdoff recovery exchange after successfully priming and exchanging 256 cyclic samples. No receive budget or timeout was changed. See `logs/soem-cold-session-functional.log` and `logs/soem-cold-session-functional-first-guest.log` under the lab directory.
+
+With RDRAND disabled and the same emulated NIC attached, the guest exited before sending an EtherCAT request. With both startup samples carrying the wrong boot identifier, the guest made exactly two zero-output attempts and stayed out of OP. The standalone raw Ethernet test also passed. See `logs/soem-cold-session-controls.log` and `logs/soem-cold-session-ethernet.log`.
+
+All three scheduled PDO boots captured valid traces with 64 fresh nominal samples and zero late or skipped nominal slots per boot. Maximum release errors were 19.4 µs, 14.5 µs and 17.6 µs, so all three missed the 10 µs emulated jitter goal. See `logs/soem-cold-session-timing.log`.
+
+A target slave needs a compatible PDO mapping and firmware that binds the boot identifier and sequence to the input it produces. Physical restart and response lifetime, and behavior after restoring a VM snapshot, remain unqualified.
 
 ### Scheduled PDO exchange at 1 ms
 

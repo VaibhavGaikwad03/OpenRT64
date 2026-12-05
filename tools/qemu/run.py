@@ -90,12 +90,13 @@ def build(app, out, clean, cmake_args=(), *, conf="prj.conf"):
     return locore, main
 
 
-def guest_command(images, cpu_count):
+def guest_command(images, cpu_count, *, rdrand=False):
     locore, main = images
+    cpu = "qemu64,+x2apic,mmx,mmxext,sse,sse2" + (",+rdrand" if rdrand else "")
     return [
         QEMU / "qemu-system-x86_64.exe", "-L", QEMU / "share",
         "-machine", "q35,acpi=off", "-accel", "tcg,thread=single",
-        "-cpu", "qemu64,+x2apic,mmx,mmxext,sse,sse2", "-m", "32", "-smp", cpu_count,
+        "-cpu", cpu, "-m", "32", "-smp", cpu_count,
         "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none",
         "-no-reboot", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         "-device", f"loader,file={main.as_posix()}", "-kernel", locore,
@@ -234,6 +235,7 @@ def main():
             print(f"SOEM timing load_workers={args.soem_load_workers} logical_cpus={max_workers}",
                   flush=True)
         failed = 0
+        previous_boot_prime = None
         for index in range(1, args.repeat + 1):
             marker = "OPENRT64 SOEM TIMING CAPTURED" if timing else "OPENRT64 SOEM PASS"
             log = logs / f"{log_name}-{index:02}.log"
@@ -246,9 +248,12 @@ def main():
                     for output in (log, fixture_log, thread_log):
                         output.unlink(missing_ok=True)
                 with cpu_load(args.soem_load_workers):
-                    run_ethernet(guest_command(images, "1"), log, QEMU_PASS_STATUS,
-                                 partial(exchange_soem, timing=timing, fixture_log=fixture_log), marker,
-                                 thread_log=thread_log)
+                    startup_prime = run_ethernet(
+                        guest_command(images, "1", rdrand=True), log, QEMU_PASS_STATUS,
+                        partial(exchange_soem, timing=timing, fixture_log=fixture_log,
+                                previous_boot_prime=previous_boot_prime), marker, thread_log=thread_log)
+                    if not timing:
+                        previous_boot_prime = startup_prime
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 if not timing:
                     raise
