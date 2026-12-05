@@ -95,7 +95,28 @@ static bool validate_view(void *address, uint64_t bytes, DWORD *protection)
 	return true;
 }
 
-static int run_device(enum ivshmem_peer_mode mode)
+static int run_mode(struct openrt64_channel *channel, enum ivshmem_peer_mode mode, uint32_t value)
+{
+	switch (mode) {
+	case IVSHMEM_PEER_INIT:
+		openrt64_channel_init(channel);
+		break;
+	case IVSHMEM_PEER_PROBE:
+		break;
+	case IVSHMEM_PEER_GET_PERIOD:
+		return run_ivshmem_telemetry_command(channel, OPENRT64_TELEMETRY_PERIOD, 0U);
+	case IVSHMEM_PEER_GET_COUNT:
+		return run_ivshmem_telemetry_command(channel, OPENRT64_TELEMETRY_COUNT, 0U);
+	case IVSHMEM_PEER_SET_PERIOD:
+		return run_ivshmem_telemetry_command(channel, OPENRT64_SET_TELEMETRY_PERIOD, value);
+	default:
+		exercise_ivshmem_peer(channel, mode);
+		break;
+	}
+	return EXIT_SUCCESS;
+}
+
+static int run_device(enum ivshmem_peer_mode mode, uint32_t value)
 {
 	HANDLE device = open_device();
 	if (device == INVALID_HANDLE_VALUE) {
@@ -119,22 +140,23 @@ static int run_device(enum ivshmem_peer_mode mode)
 	} else {
 		fprintf(stderr, "IVSHMEM FAIL: unexpected length for the driver mapping response\n");
 	}
+	int result = EXIT_FAILURE;
 	if (valid) {
 		printf("OPENRT64 WINDOWS IVSHMEM MAP peer=%u bytes=%" PRIu64 " protection=0x%lx cache=cached\n",
 		       (unsigned int)map.peer, map.bytes, (unsigned long)protection);
-		if (mode != IVSHMEM_PEER_PROBE) {
-			exercise_ivshmem_peer(map.address, mode);
-		}
+		result = run_mode(map.address, mode, value);
 	}
 	if (!DeviceIoControl(device, IVSHMEM_UNMAP, NULL, 0, NULL, 0, &returned, NULL)) {
 		windows_error("IVSHMEM unmap request failed", GetLastError());
-		valid = false;
+		if (result == EXIT_SUCCESS) {
+			result = EXIT_FAILURE;
+		}
 	}
 	CloseHandle(device);
-	return valid ? EXIT_SUCCESS : EXIT_FAILURE;
+	return result;
 }
 
-static int run_backing_file(const wchar_t *path, enum ivshmem_peer_mode mode)
+static int run_backing_file(const wchar_t *path, enum ivshmem_peer_mode mode, uint32_t value)
 {
 	HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
 				  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -170,17 +192,13 @@ static int run_backing_file(const wchar_t *path, enum ivshmem_peer_mode mode)
 	}
 
 	DWORD protection;
-	bool valid = validate_view(view, (uint64_t)size.QuadPart, &protection);
-	if (valid && mode == IVSHMEM_PEER_INIT) {
-		openrt64_channel_init(view);
-	} else if (valid) {
-		exercise_ivshmem_peer(view, mode);
-	}
+	const bool valid = validate_view(view, (uint64_t)size.QuadPart, &protection);
+	const int result = valid ? run_mode(view, mode, value) : EXIT_FAILURE;
 	if (!UnmapViewOfFile(view)) {
 		windows_error("could not unmap the backing file", GetLastError());
-		return EXIT_FAILURE;
+		return result == EXIT_SUCCESS ? EXIT_FAILURE : result;
 	}
-	return valid ? EXIT_SUCCESS : EXIT_FAILURE;
+	return result;
 }
 
 static enum ivshmem_peer_mode parse_mode(const wchar_t *name)
@@ -193,6 +211,9 @@ static enum ivshmem_peer_mode parse_mode(const wchar_t *name)
 		[IVSHMEM_PEER_REPLACEMENT] = L"replacement",
 		[IVSHMEM_PEER_SERVER_RESTART] = L"server-restart",
 		[IVSHMEM_PEER_TELEMETRY] = L"telemetry",
+		[IVSHMEM_PEER_GET_PERIOD] = L"get-period",
+		[IVSHMEM_PEER_GET_COUNT] = L"get-count",
+		[IVSHMEM_PEER_SET_PERIOD] = L"set-period",
 	};
 	for (size_t mode = 1; mode < sizeof(names) / sizeof(names[0]); ++mode) {
 		if (wcscmp(name, names[mode]) == 0) {
@@ -202,11 +223,28 @@ static enum ivshmem_peer_mode parse_mode(const wchar_t *name)
 	return IVSHMEM_PEER_INVALID;
 }
 
+static bool parse_period(const wchar_t *argument, uint32_t *period)
+{
+	uint32_t value = 0;
+	for (; *argument != L'\0'; ++argument) {
+		if (*argument < L'0' || *argument > L'9') {
+			return false;
+		}
+		value = 10U * value + (uint32_t)(*argument - L'0');
+		if (value > OPENRT64_TELEMETRY_MAX_MS) {
+			return false;
+		}
+	}
+	*period = value;
+	return value >= OPENRT64_TELEMETRY_MIN_MS;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
-	if (argc != 3) {
+	if (argc < 3 || argc > 4) {
 		fprintf(stderr, "Usage: ivshmem-peer.exe --device probe|original|replacement|server-restart|telemetry\n"
-				"       ivshmem-peer.exe BACKING_FILE init|original|replacement|server-restart|telemetry\n");
+				"       ivshmem-peer.exe BACKING_FILE init|original|replacement|server-restart|telemetry\n"
+				"       ivshmem-peer.exe {--device|BACKING_FILE} get-period|get-count|set-period MS\n");
 		return EXIT_FAILURE;
 	}
 	const bool device = wcscmp(argv[1], L"--device") == 0;
@@ -215,5 +253,16 @@ int wmain(int argc, wchar_t **argv)
 		fprintf(stderr, "IVSHMEM FAIL: unsupported mode for the selected mapping\n");
 		return EXIT_FAILURE;
 	}
-	return device ? run_device(mode) : run_backing_file(argv[1], mode);
+	uint32_t value = 0;
+	if (mode == IVSHMEM_PEER_SET_PERIOD) {
+		if (argc != 4 || !parse_period(argv[3], &value)) {
+			fprintf(stderr, "IVSHMEM FAIL: set-period expects a whole number of milliseconds from %d to %d\n",
+				OPENRT64_TELEMETRY_MIN_MS, OPENRT64_TELEMETRY_MAX_MS);
+			return EXIT_FAILURE;
+		}
+	} else if (argc != 3) {
+		fprintf(stderr, "IVSHMEM FAIL: unexpected command argument\n");
+		return EXIT_FAILURE;
+	}
+	return device ? run_device(mode, value) : run_backing_file(argv[1], mode, value);
 }

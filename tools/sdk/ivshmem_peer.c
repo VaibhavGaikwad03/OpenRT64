@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "ivshmem_peer.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +17,7 @@
 #include <unistd.h>
 #endif
 
-enum { EXCHANGES = 256, TICK_RATE = 10000, IO_TIMEOUT_MS = 15000 };
+enum { EXCHANGES = 256, TICK_RATE = 10000, IO_TIMEOUT_MS = 15000, COMMAND_TIMEOUT_MS = 3000 };
 
 static void require(bool passed, const char *message)
 {
@@ -54,6 +55,74 @@ static enum openrt64_channel_result send_request(struct openrt64_channel *channe
 	uint8_t frame[OPENRT64_FRAME_SIZE];
 	openrt64_encode(frame, message);
 	return openrt64_channel_send(channel, client, frame);
+}
+
+int run_ivshmem_telemetry_command(struct openrt64_channel *channel, uint8_t opcode, uint32_t value)
+{
+	const bool writing = opcode == OPENRT64_SET_TELEMETRY_PERIOD;
+	const bool reading_count = opcode == OPENRT64_TELEMETRY_COUNT;
+	const bool valid_period = value >= OPENRT64_TELEMETRY_MIN_MS && value <= OPENRT64_TELEMETRY_MAX_MS;
+	if (writing ? !valid_period : (value != 0U || (!reading_count && opcode != OPENRT64_TELEMETRY_PERIOD))) {
+		fprintf(stderr, "IVSHMEM FAIL: invalid telemetry command\n");
+		return EXIT_FAILURE;
+	}
+
+	struct openrt64_channel_client client;
+	if (openrt64_channel_connect(channel, &client) != OPENRT64_CHANNEL_OK) {
+		fprintf(stderr, "IVSHMEM FAIL: could not start a telemetry session\n");
+		return EXIT_FAILURE;
+	}
+
+	const struct openrt64_message request = { .opcode = opcode, .sequence = 1U, .value = value };
+	const uint64_t deadline = now_ms() + COMMAND_TIMEOUT_MS;
+	enum openrt64_channel_result result;
+	do {
+		result = send_request(channel, &client, &request);
+		if (result == OPENRT64_CHANNEL_OK) {
+			break;
+		}
+		if (result != OPENRT64_CHANNEL_FULL && result != OPENRT64_CHANNEL_RESETTING) {
+			break;
+		}
+		pause_ms(1);
+	} while (now_ms() < deadline);
+	if (result != OPENRT64_CHANNEL_OK) {
+		fprintf(stderr, "IVSHMEM FAIL: telemetry command could not be submitted\n");
+		return EXIT_FAILURE;
+	}
+
+	uint8_t frame[OPENRT64_FRAME_SIZE];
+	while (now_ms() < deadline) {
+		result = openrt64_channel_receive(channel, &client, frame);
+		if (result == OPENRT64_CHANNEL_EMPTY) {
+			pause_ms(1);
+			continue;
+		}
+		struct openrt64_message reply;
+		if (result != OPENRT64_CHANNEL_OK || openrt64_decode(&reply, frame) != 0 ||
+		    reply.sequence != request.sequence) {
+			break;
+		}
+		if (reply.opcode == (OPENRT64_SEMANTIC_ERROR | OPENRT64_RESPONSE) && reply.value == 1U) {
+			fprintf(stderr, "IVSHMEM FAIL: guest rejected the telemetry command\n");
+			return EXIT_FAILURE;
+		}
+		if (reply.opcode != (opcode | OPENRT64_RESPONSE) || (writing && reply.value != value) ||
+		    (!reading_count && (reply.value < OPENRT64_TELEMETRY_MIN_MS ||
+				       reply.value > OPENRT64_TELEMETRY_MAX_MS))) {
+			break;
+		}
+		printf("%s=%" PRIu32 "\n", reading_count ? "telemetry_count" : "telemetry_period_ms", reply.value);
+		return EXIT_SUCCESS;
+	}
+
+	if (writing) {
+		fprintf(stderr, "IVSHMEM UNKNOWN: period write was submitted without a confirmed reply. "
+			"Read the current period before retrying.\n");
+		return 2;
+	}
+	fprintf(stderr, "IVSHMEM FAIL: could not confirm telemetry read\n");
+	return EXIT_FAILURE;
 }
 
 static void send_when_ready(struct openrt64_channel *channel,
@@ -245,6 +314,17 @@ static void exercise_telemetry_backpressure(struct openrt64_channel *channel)
 	       client.epoch, OPENRT64_TELEMETRY_MAX_MS, period, burst_size);
 }
 
+static void exercise_telemetry_commands(struct openrt64_channel *channel)
+{
+	require(run_ivshmem_telemetry_command(channel, OPENRT64_SET_TELEMETRY_PERIOD, 250U) == EXIT_SUCCESS &&
+		run_ivshmem_telemetry_command(channel, OPENRT64_TELEMETRY_PERIOD, 0U) == EXIT_SUCCESS &&
+		run_ivshmem_telemetry_command(channel, OPENRT64_TELEMETRY_COUNT, 0U) == EXIT_SUCCESS &&
+		run_ivshmem_telemetry_command(channel, OPENRT64_SET_TELEMETRY_PERIOD,
+					     OPENRT64_TELEMETRY_DEFAULT_MS) == EXIT_SUCCESS,
+		"standalone telemetry commands failed");
+	printf("OPENRT64 IVSHMEM TELEMETRY COMMANDS PASS\n");
+}
+
 void exercise_ivshmem_peer(struct openrt64_channel *channel, enum ivshmem_peer_mode mode)
 {
 	if (mode == IVSHMEM_PEER_SERVER_RESTART) {
@@ -254,6 +334,7 @@ void exercise_ivshmem_peer(struct openrt64_channel *channel, enum ivshmem_peer_m
 	if (mode == IVSHMEM_PEER_TELEMETRY) {
 		exercise_telemetry(channel);
 		exercise_telemetry_backpressure(channel);
+		exercise_telemetry_commands(channel);
 		return;
 	}
 

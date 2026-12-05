@@ -222,15 +222,15 @@ def verify_server_restart(library):
 
 
 @contextmanager
-def run_ivshmem_peer(peer, backing, mode, marker):
+def run_ivshmem_peer(peer, backing, mode, marker, *arguments, exit_code=0):
     log = backing.parent / f"{mode}.log"
     with log.open("w") as output, subprocess.Popen(
-            [peer, backing, mode], stdout=output, stderr=subprocess.STDOUT) as process:
+            [peer, backing, mode, *arguments], stdout=output, stderr=subprocess.STDOUT) as process:
         try:
             yield log
             result = process.wait(timeout=15)
             text = log.read_text(encoding="ascii")
-            if result != 0 or marker not in text:
+            if result != exit_code or marker not in text:
                 raise RuntimeError(f"Windows IVSHMEM {mode} failed.\n{text}")
             print(text, end="", flush=True)
         finally:
@@ -257,8 +257,9 @@ def verify_ivshmem_peer(library, sdk):
         backing.write_bytes(bytes(4096))
         subprocess.run([peer, backing, "init"], check=True, timeout=10)
         with backing.open("r+b") as file, mmap.mmap(file.fileno(), 0) as view:
-            exchange_ivshmem_peer(library, peer, backing,
-                                  ctypes.addressof(ctypes.c_char.from_buffer(view)))
+            channel = ctypes.addressof(ctypes.c_char.from_buffer(view))
+            exchange_ivshmem_peer(library, peer, backing, channel)
+            verify_telemetry_commands(library, peer, backing, channel)
 
     print("Windows IVSHMEM peer file-mapping tests PASS.", flush=True)
 
@@ -332,6 +333,75 @@ def exchange_ivshmem_peer(library, peer, backing, channel):
             time.sleep(0.001)
         library.openrt64_channel_start_server(channel)
         answer_ivshmem_queries(library, channel, 4, deadline)
+
+
+def verify_telemetry_commands(library, peer, backing, channel):
+    epoch = ctypes.c_uint32()
+    frame = ctypes.create_string_buffer(FRAME.size)
+    poll = library.openrt64_channel_poll
+    reply = library.openrt64_channel_reply
+
+    def expect_request(opcode, value):
+        retry(poll, channel, frame, ctypes.byref(epoch), busy_codes=(EMPTY, RESETTING),
+              deadline=time.monotonic() + 5)
+        if FRAME.unpack(frame.raw) != (b"OR64", 1, opcode, 0, 1, value):
+            raise RuntimeError("The Windows telemetry command submitted the wrong request.")
+
+    for arguments in ((), ("",), ("9",), ("1001",), ("-20",), ("10x",), ("999999999999999999999",)):
+        invalid = subprocess.run([peer, backing, "set-period", *arguments], capture_output=True,
+                                 text=True, timeout=5)
+        if invalid.returncode != 1 or "set-period expects" not in invalid.stderr:
+            raise RuntimeError(f"The Windows peer accepted invalid period arguments {arguments!r}.")
+    if poll(channel, frame, ctypes.byref(epoch)) != EMPTY:
+        raise RuntimeError("Period argument validation touched the channel.")
+
+    cases = (
+        ("set-period", ("10",), 0x04, 10, 10, "telemetry_period_ms=10\n"),
+        ("set-period", ("1000",), 0x04, 1000, 1000, "telemetry_period_ms=1000\n"),
+        ("get-period", (), 0x03, 0, 1000, "telemetry_period_ms=1000\n"),
+        ("get-count", (), 0x05, 0, 0xffffffff, "telemetry_count=4294967295\n"),
+    )
+    for mode, arguments, opcode, request_value, reply_value, output in cases:
+        with run_ivshmem_peer(peer, backing, mode, output, *arguments):
+            expect_request(opcode, request_value)
+            response = FRAME.pack(b"OR64", 1, opcode | 0x80, 0, 1, reply_value)
+            if reply(channel, epoch.value, response) != OK:
+                raise RuntimeError("Could not publish a Windows telemetry reply.")
+
+    with run_ivshmem_peer(peer, backing, "set-period", "guest rejected the telemetry command", "400", exit_code=1):
+        expect_request(0x04, 400)
+        if reply(channel, epoch.value, FRAME.pack(b"OR64", 1, 0xff, 0, 1, 1)) != OK:
+            raise RuntimeError("Could not publish a telemetry rejection.")
+
+    unknown = "IVSHMEM UNKNOWN: period write was submitted without a confirmed reply"
+    with run_ivshmem_peer(peer, backing, "set-period", unknown, "450", exit_code=2):
+        expect_request(0x04, 450)
+        if reply(channel, epoch.value, FRAME.pack(b"OR64", 1, 0x84, 0, 2, 450)) != OK:
+            raise RuntimeError("Could not publish a miscorrelated telemetry reply.")
+
+    with run_ivshmem_peer(peer, backing, "set-period", unknown, "500", exit_code=2):
+        expect_request(0x04, 500)
+        library.openrt64_channel_start_server(channel)
+    with run_ivshmem_peer(peer, backing, "get-period", "telemetry_period_ms=100\n"):
+        expect_request(0x03, 0)
+        if reply(channel, epoch.value, FRAME.pack(b"OR64", 1, 0x83, 0, 1, 100)) != OK:
+            raise RuntimeError("Could not publish the telemetry read after server startup.")
+
+    with run_ivshmem_peer(peer, backing, "set-period", unknown, "550", exit_code=2):
+        expect_request(0x04, 550)  # Model a write applied by the server with a lost acknowledgment.
+    if poll(channel, frame, ctypes.byref(epoch)) != EMPTY:
+        raise RuntimeError("The native peer retried a submitted period write.")
+    with run_ivshmem_peer(peer, backing, "get-period", "telemetry_period_ms=550\n"):
+        expect_request(0x03, 0)
+        if reply(channel, epoch.value, FRAME.pack(b"OR64", 1, 0x83, 0, 1, 550)) != OK:
+            raise RuntimeError("Could not publish the telemetry read after a lost acknowledgment.")
+
+    with run_ivshmem_peer(peer, backing, "set-period", "could not be submitted", "600", exit_code=1):
+        pass  # Leave the new session unacknowledged through the command deadline.
+    if poll(channel, frame, ctypes.byref(epoch)) != RESETTING or poll(channel, frame, ctypes.byref(epoch)) != EMPTY:
+        raise RuntimeError("A telemetry write was queued before its session was acknowledged.")
+
+    print("Windows IVSHMEM telemetry commands PASS, including rejection, restart and timeout.", flush=True)
 
 
 def verify():

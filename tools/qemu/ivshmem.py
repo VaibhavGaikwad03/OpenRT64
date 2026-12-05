@@ -122,8 +122,11 @@ def run_alpine(command, log, repeat):
                "OPENRT64 IVSHMEM SERVER RESTART PASS",
                "OPENRT64 IVSHMEM TELEMETRY PASS",
                "OPENRT64 IVSHMEM TELEMETRY BACKPRESSURE PASS",
+               "telemetry_period_ms=250", "telemetry_count=", "telemetry_period_ms=100",
+               "OPENRT64 IVSHMEM TELEMETRY COMMANDS PASS",
                "OPENRT64 IVSHMEM BOOT PASS")
-    counts = (1, 2 * repeat, 2 * repeat, repeat, repeat, repeat, repeat, repeat)
+    counts = (1, 2 * repeat, 2 * repeat, repeat, repeat, repeat, repeat, 2 * repeat,
+              repeat, repeat, repeat, repeat)
     for marker, count in zip(markers, counts, strict=True):
         matching = [line for line in records if line.startswith(marker)]
         if len(matching) != count:
