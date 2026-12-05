@@ -252,7 +252,7 @@ On 5 December 2026 all ten QEMU boots accepted the valid fourth response and pas
 
 The Zephyr port keeps 16 SOEM TX/RX buffers. A single-datagram logical read/write (LRW) request takes the next wire index in the range 16–255 on its first transmission. The matcher compares the received index with the stored transmit header. Buffer access continues to use the SOEM buffer index. Discovery and configured-address state requests use the original indexes 0–15. [EtherCAT datagram layout](https://www.ethercat.org/download/documents/EtherCAT_Device_Protocol_Poster.pdf#page=1)
 
-The functional fixture checks every PDO index through one full rotation and wrap, then verifies the existing loss and recovery cases. The guest checks 256 consecutive operational samples in the extended case alongside the other PDO exchanges. Run `--target soem --clean --repeat 10`. The scheduled variant keeps the 24 warm-up exchanges. The 240-request rotation reduces how often a PDO index is reused. To qualify a response-lifetime bound, measure the fastest supported reuse interval, including recovery bursts, and account for queued replies through NIC and link reset. A supported application-level freshness check is also a candidate.
+The functional fixture checks every PDO index through one full rotation and wrap, then verifies the existing loss and recovery cases. The guest checks 256 consecutive operational samples in the extended case alongside the other PDO exchanges. Run `--target soem --clean --repeat 10`. The scheduled variant keeps the 24 warm-up exchanges. The 240-request rotation reduces how often a PDO index is reused. To qualify a response-lifetime bound, measure the fastest supported reuse interval, including recovery bursts, and account for queued replies through NIC and link reset. [Application sample sequence](#pdo-application-sample-sequence)
 
 On 5 December 2026 the first clean-build boot passed the index rotation and then timed out on an AL-status read during recovery. A repeat with the same build and no concurrent builds passed all ten functional boots. Each boot verified all 240 wire indexes, one wrap, 256 consecutive valid operational samples and the receive budget and recovery checks. The standalone raw Ethernet regression passed. All three scheduled runs captured valid traces, and two nominal phases met the emulator timing goal. The combined logs are `logs/soem-pdo-wire-index*.log`. The successful serial logs are under `logs/soem-pdo-wire-index/`.
 
@@ -266,7 +266,29 @@ On 5 December 2026 all ten functional boots passed. The fixture saw zero PDO tra
 
 The raw Ethernet regression passed. All three scheduled boots produced valid traces and delivered 64 fresh nominal samples per boot. Two nominal phases met the emulator timing goal. The remaining nominal phase exceeded the release jitter target at 21.9 µs. Those logs are `logs/soem-pdo-reuse-holdoff-ethernet.log` and `logs/soem-pdo-reuse-holdoff-timing.log`.
 
-The guard uses timestamps held in the current NIC session. Deployment requires a verified bound on transmit queueing, replies in flight, and receive queue residence on the target link. Reset and reopen also need a defined quiesce and drain procedure before PDOs resume.
+The guard uses timestamps held in the current NIC session. A warm socket reopen preserves those timestamps. Deployment requires a verified bound on transmit queueing, replies in flight, and receive queue residence on the target link. [Socket reopen qualification](#pdo-recovery-after-socket-reopen)
+
+### PDO recovery after socket reopen
+
+The functional guest inhibits application outputs and verifies clean SAFE-OP with the simulated slave before replacing the Zephyr packet socket. The reopen retains the current SOEM control and PDO indexes and the PDO send timestamps. During rearm, the port blocks all sends and drains at most four packets per nonblocking call. It requires an empty socket and at least 250 ms of guest time since binding or the last discarded packet. The functional guest allows up to one second for rearm and keeps its last application input stale. It verifies zero-output PDO exchanges in SAFE-OP and OP before the next application PDO.
+
+Run `--target soem --clean --repeat 10` to reproduce this functional case. The fixture supplies residual AL-status replies during the quiet window, checks that the guest remains silent, and checks SAFE-OP, zero outputs and uninterrupted PDO index progression through recovery. The 250 ms window is a QEMU lab setting. Physical NIC reset, device queues and the deployed response-lifetime bound still require qualification.
+
+On 5 December 2026 all ten clean-build functional boots passed. Each boot drained three frames, observed a quiet window of 253.158–263.493 ms, and resumed the PDO sequence at index 41. The replacement socket rearmed after 313.178–323.694 ms in guest time. Each boot then verified zero output and delivered a fresh application sample. The full functional log is `logs/soem-socket-reopen-functional.log` under the lab directory.
+
+The raw Ethernet check passed. All three scheduled PDO regression boots captured valid traces with 64 fresh nominal samples each. Two nominal phases met the emulated timing goal. The other delivered every nominal sample on time and exceeded the release jitter threshold at 25.2 µs. The scheduled variant does its measurements without reopening the socket. See `logs/soem-socket-reopen-ethernet.log` and `logs/soem-socket-reopen-timing.log` under the lab directory.
+
+### PDO application sample sequence
+
+The QEMU fixture now maps nine bytes in each direction in one logical read/write datagram. Each direction has a value byte followed by a 64-bit little-endian sequence. The guest assigns a new sequence to each attempted exchange and preserves it across a warm socket reopen. The fixture records that sequence with the input it produces. Zephyr publishes the input as fresh only when SOEM reports working counter 3 and the returned sample sequence equals the request sequence. An old sequence counts as a missed application cycle. After three misses Zephyr inhibits application output and retains the last accepted value marked stale. Zero-output recovery in SAFE-OP and OP also requires a matching sequence.
+
+The functional test supplies cached input samples in three consecutive OP exchanges with working counter 3. It then supplies a cached zero-output sample for the first SAFE-OP prime with the same working counter and the correct safe input value. The guest must keep the application sample stale, qualify a fresh zero-output sample in SAFE-OP and OP, and accept a new application sample only after recovery. Run `--target soem --clean --repeat 10` from the repo root.
+
+On 5 December 2026 all ten clean-build functional QEMU boots passed. Zephyr counted 30 stale application samples and 10 stale SAFE-OP samples. All ten boots inhibited application output, required a fresh prime, and accepted the new application sample only after zero-output qualification in OP. The 256-sample cyclic check and the prior socket reopen, holdoff, watchdog and reply-budget cases also passed on every boot. See `logs/soem-pdo-sample-sequence-functional.log` under the lab directory.
+
+The raw Ethernet regression passed. All three scheduled PDO boots produced valid traces and delivered 64 fresh nominal samples per boot before the deadline. Two nominal runs met the emulated jitter goal. The third measured 10.2 µs against the 10 µs target. See `logs/soem-pdo-sample-sequence-ethernet.log` and `logs/soem-pdo-sample-sequence-timing.log` under the lab directory.
+
+This layout is specific to the simulated slave. A target device needs a compatible PDO mapping and firmware that associates the sequence with its actual sample. Sequences start again with a new guest boot. Target response lifetime and the startup behavior across a full restart still require qualification.
 
 ### Scheduled PDO exchange at 1 ms
 
@@ -318,7 +340,7 @@ The three-worker run had one timeout before the first EtherCAT result. Two six-w
 
 The functional SOEM suite passed three clean-build boots and the standalone raw Ethernet check passed. Both instrumented tick-sleep boots captured valid traces and missed the timing goals. The same trace audit passed for their 256 slot records. These runs are recorded in `soem-timing-stages-functional.log`, `raw-ethernet-timing-stages.log` and `soem-timing-stages-sleep.log`.
 
-The NIC port rejects mismatched EtherCAT length, index, command and address, among other header checks. These timing captures used 16 indexes. The later PDO rotation covers 240 indexes on the wire. A reply identical in all observable fields remains ambiguous after reuse. The fixture's changing output and expected input pattern provide an additional check for this simulated slave. Physical qualification needs an explicit response-lifetime bound or a supported application-level freshness check. [PDO index rotation](#pdo-wire-index-rotation)
+The NIC port rejects mismatched EtherCAT length, index, command and address, among other header checks. These timing captures used 16 indexes. The later PDO rotation covers 240 indexes on the wire, and the simulated slave now returns the application sample sequence. A reply identical in all observable fields remains ambiguous after reuse. Physical qualification still needs an explicit response-lifetime bound and a review of the target device's available freshness checks. [PDO index rotation](#pdo-wire-index-rotation) · [Application sample sequence](#pdo-application-sample-sequence)
 
 #### Correlating guest stalls with Windows thread progress
 

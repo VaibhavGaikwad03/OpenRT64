@@ -2,12 +2,15 @@
 #ifndef OPENRT64_SOEM_NICDRV_H
 #define OPENRT64_SOEM_NICDRV_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <soem/ec_type.h>
 
 enum {
 	PDO_RX_FRAME_BUDGET = 4,
 	PDO_WIRE_INDEX_COUNT = UINT8_MAX + 1 - EC_MAXBUF,
+	SOEM_REOPEN_DRAIN_BUDGET = 4,
+	SOEM_REOPEN_QUIET_MS = 250,
 };
 
 struct pdo_nic_timing {
@@ -28,6 +31,9 @@ typedef struct {
 	struct pdo_nic_timing *pdo_timing;
 	uint64_t pdo_reuse_holdoff_cycles;
 	uint64_t pdo_last_tx_cycles[PDO_WIRE_INDEX_COUNT];
+	uint64_t reopen_activity_cycles;
+	unsigned int reopen_discarded;
+	bool reopening;
 	uint8 lastidx;
 	uint8_t next_pdo_wire_index;
 	int txbuflength[EC_MAXBUF];
@@ -46,6 +52,10 @@ extern const uint16 secMAC[3];
 
 int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary);
 int ecx_closenic(ecx_portt *port);
+/* Call between transactions after the slave has reached safe output state. */
+bool openrt64_soem_reopen(ecx_portt *port);
+/* Drain up to SOEM_REOPEN_DRAIN_BUDGET packets. Returns -EAGAIN while gated. */
+int openrt64_soem_rearm(ecx_portt *port);
 void ecx_setbufstat(ecx_portt *port, uint8 idx, int state);
 uint8 ecx_getindex(ecx_portt *port);
 int ecx_outframe_red(ecx_portt *port, uint8 idx);

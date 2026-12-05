@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import select
 import socket
 import struct
 import subprocess
@@ -12,8 +13,8 @@ from pathlib import Path
 
 from control import receive_exact
 from ethercat_slave import (ACK, ALCTL, ALSTAT, AL_SM_WATCHDOG, BWR, BRD, DLALIAS, FPRD, FPWR, INIT, LRW,
-                            OP, SAFE_OP, SAFE_OUTPUT, TYPE, WATCHDOG_MISSED_OUTPUTS, Datagram,
-                            SyntheticSlave)
+                            OP, PDO_BYTES, PDO_CHANNEL_BYTES, SAFE_OP, SAFE_OUTPUT, TYPE,
+                            WATCHDOG_MISSED_OUTPUTS, Datagram, SyntheticSlave)
 
 PDO_RX_FRAME_BUDGET = 4
 PDO_WIRE_INDEX_FIRST = 16
@@ -101,6 +102,8 @@ def exchange_soem(peer, *, timing=False, fixture_log=None):
             previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=True)
         else:
             previous = exchange_pdo_reuse_holdoff(peer, slave, previous)
+            previous = exchange_pdo_socket_reopen(peer, slave, previous)
+            previous = exchange_pdo_outage(peer, slave, previous, 0x41, 0x4e, stale_samples=True)
             previous = exchange_pdo_outage(peer, slave, previous, 0x31, 0x4b, block_outputs=True)
             previous = exchange_pdo_outage(peer, slave, previous, 0x61, 0x6b,
                                            recovery_fault=retry_al_status, invalid_replies=True)
@@ -144,6 +147,10 @@ def exchange_discovery(peer, slave, previous):
     raise RuntimeError("The discovery guest never read back PRE-OP.")
 
 
+def pdo_with_input_value(data, value):
+    return data[:PDO_CHANNEL_BYTES] + bytes((value,)) + data[PDO_CHANNEL_BYTES + 1:]
+
+
 def exchange_pdo(peer, slave, previous, *, repeated_cycles):
     # SAFE-OP priming, then OP success, reply loss, low WKC and recovery.
     commands = (0x00, 0x12, 0x27, 0x36, 0x48, *(0x80 + cycle % 0x80 for cycle in range(repeated_cycles)))
@@ -169,11 +176,11 @@ def exchange_pdo(peer, slave, previous, *, repeated_cycles):
         if cycle == 2:
             dropped = request.reply(data, 3)
         elif cycle == 3:
-            send_frame(peer, request.reply(bytes((data[0], 0xe1)), 2))
+            send_frame(peer, request.reply(pdo_with_input_value(data, 0xe1), 2))
         else:
             reply = request.reply(data, 3)
             if cycle == 4:
-                wrong_address = bytearray(request.reply(bytes((data[0], 0x7f)), 3))
+                wrong_address = bytearray(request.reply(pdo_with_input_value(data, 0x7f), 3))
                 wrong_address[18] ^= 1  # Same index and format, different logical address.
                 invalid = [dropped] + [wrong_address] * (PDO_RX_FRAME_BUDGET - 2)
                 send_paced_frames(peer, [*invalid, reply])
@@ -257,15 +264,46 @@ def exchange_pdo_reuse_holdoff(peer, slave, previous):
     return exchange_pdo_outage(peer, slave, retry.frame, None, 0x2b)
 
 
+def following_pdo_index(index):
+    return PDO_WIRE_INDEX_FIRST + (index - PDO_WIRE_INDEX_FIRST + 1) % PDO_WIRE_INDEX_COUNT
+
+
+def exchange_pdo_socket_reopen(peer, slave, previous):
+    next_index = following_pdo_index(Datagram.parse(previous).index)
+    safe_op, _ = recovery_request(peer, slave, previous, state=SAFE_OP)
+    send_frame(peer, slave.exchange(safe_op))
+    readback, _ = recovery_request(peer, slave, safe_op.frame)
+    reply = slave.exchange(readback)
+    if slave.state != SAFE_OP or slave.output != SAFE_OUTPUT:
+        raise RuntimeError("The simulated slave must reach SAFE-OP before socket reopen.")
+    send_frame(peer, reply)
+
+    # Model already-in-flight receive traffic while the replacement socket is quarantined.
+    time.sleep(0.050)
+    send_paced_frames(peer, [reply] * 3)
+    readable, _, _ = select.select([peer], [], [], 0.120)
+    if readable or slave.state != SAFE_OP or slave.output != SAFE_OUTPUT:
+        raise RuntimeError("EtherCAT traffic resumed before the socket quiet window.")
+
+    previous = exchange_pdo_outage(peer, slave, readback.frame, None, 0x2d, next_index=next_index)
+    print(f"SOEM fixture verified socket reopen with safe outputs and preserved PDO index {next_index}.",
+          flush=True)
+    return previous
+
+
 def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=False, recovery_fault=None,
-                        invalid_replies=False):
+                        invalid_replies=False, next_index=None, stale_samples=False):
     missed = () if first is None else range(first, first + 3)
     prime_start = len(missed)
     commands = (*missed, SAFE_OUTPUT, SAFE_OUTPUT)
     if resumed is not None:
         commands += (SAFE_OUTPUT, resumed)
     bad_primes = 2 if resumed is None else 1
+    after_reopen = next_index is not None
     prior_output = slave.output
+    cached_input, cached_safe_input = slave.pdo_input, slave.safe_pdo_input
+    if stale_samples and (cached_input is None or cached_safe_input is None):
+        raise RuntimeError("The stale-input case needs previous application and safe-output samples.")
     cycle = 0
     for _ in range(64):
         frame = receive_frame(peer)
@@ -279,8 +317,12 @@ def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=
             send_frame(peer, slave.exchange(request))
             continue
 
+        if after_reopen:
+            if request.index != next_index:
+                raise RuntimeError(f"PDO after socket reopen expected index {next_index}, got {request.index}.")
+            next_index = following_pdo_index(next_index)
         output = commands[cycle]
-        if (request.position, request.register, len(request.data)) != (0, 0, 2) or request.data[0] != output:
+        if (request.position, request.register, len(request.data)) != (0, 0, PDO_BYTES) or request.data[0] != output:
             raise RuntimeError(f"PDO outage cycle {cycle} expected output 0x{output:02x}: {frame.hex()}.")
 
         if cycle < prime_start:
@@ -295,12 +337,18 @@ def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=
                     malformed = bytearray(request.reply(data, 3))
                     malformed[14] -= 1  # Deliberately inconsistent length in the synthetic reply.
                     send_paced_frames(peer, [malformed] * PDO_RX_FRAME_BUDGET)
+                elif stale_samples:
+                    send_frame(peer, request.reply(request.data[:PDO_CHANNEL_BYTES] + cached_input, 3))
             if slave.output != expected_output:
                 raise RuntimeError(f"Unexpected applied output during PDO outage cycle {cycle}.")
         elif cycle < prime_start + bad_primes:
             if slave.state != SAFE_OP or not slave.safe_op_observed or slave.output != SAFE_OUTPUT:
                 raise RuntimeError("The first recovery PDO arrived before clean SAFE-OP with safe output.")
-            send_frame(peer, request.reply(bytes((output, 0xe1)), 2))
+            if stale_samples:
+                # The safe value is correct, but the slave's sampled sequence is still old.
+                send_frame(peer, request.reply(request.data[:PDO_CHANNEL_BYTES] + cached_safe_input, 3))
+            else:
+                send_frame(peer, request.reply(pdo_with_input_value(request.data, 0xe1), 2))
         else:
             expected_state = SAFE_OP if cycle == prime_start + 1 else OP
             if slave.state != expected_state:
@@ -320,10 +368,13 @@ def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=
         if cycle == len(commands):
             if resumed is None:
                 print("SOEM fixture verified SAFE-OP with safe outputs after failed priming.", flush=True)
-            elif first is None:
+            elif stale_samples:
+                print("SOEM fixture supplied three old application samples and one old safe sample with WKC 3, "
+                      "then verified fresh zero-output qualification and recovery.", flush=True)
+            elif first is None and not after_reopen:
                 print("SOEM fixture saw no early PDO output and verified recovery after the index holdoff.",
                       flush=True)
-            else:
+            elif not after_reopen:
                 case = "blocked outputs and watchdog trip" if block_outputs else "lost replies with outputs applied"
                 print(f"SOEM fixture verified PDO recovery after {case}.", flush=True)
             return previous
@@ -392,7 +443,7 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
             continue
         if inject_faults and slot == 4:
             low_wkc += 1
-            reply = request.reply(bytes((data[0], 0xe1)), 2)
+            reply = request.reply(pdo_with_input_value(data, 0xe1), 2)
         else:
             reply = request.reply(data, 3)
         trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, reply=reply)

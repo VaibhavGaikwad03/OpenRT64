@@ -20,8 +20,11 @@ WATCHDOG_MISSED_OUTPUTS = 2
 STATION = 0x1001
 EEPROM_IDENTITY = {0x08: 0x00005264, 0x0A: 0x00000064, 0x0C: 0x00010002, 0x0E: 0x12345678}
 OUTPUT_RAM, INPUT_RAM = 0x1000, 0x1100
-OUTPUT_SM = struct.pack("<HHBBBB", OUTPUT_RAM, 1, 0x64, 0, 1, 0)
-INPUT_SM = struct.pack("<HHBBBB", INPUT_RAM, 1, 0x20, 0, 1, 0)
+PDO_CHANNEL = struct.Struct("<BQ")
+PDO_CHANNEL_BYTES = PDO_CHANNEL.size
+PDO_BYTES = 2 * PDO_CHANNEL_BYTES
+OUTPUT_SM = struct.pack("<HHBBBB", OUTPUT_RAM, PDO_CHANNEL_BYTES, 0x64, 0, 1, 0)
+INPUT_SM = struct.pack("<HHBBBB", INPUT_RAM, PDO_CHANNEL_BYTES, 0x20, 0, 1, 0)
 
 
 def sii_category(kind, data):
@@ -29,9 +32,10 @@ def sii_category(kind, data):
 
 
 def sii_pdo(index, sync_manager, entry):
-    header = struct.pack("<HBBBBH", index, 1, sync_manager, 0, 0, 0)
-    bit_mapping = struct.pack("<HBBBBH", entry, 1, 0, 0x05, 8, 0)  # UNSIGNED8
-    return header + bit_mapping
+    header = struct.pack("<HBBBBH", index, 2, sync_manager, 0, 0, 0)
+    value = struct.pack("<HBBBBH", entry, 1, 0, 0x05, 8, 0)  # UNSIGNED8
+    sequence = struct.pack("<HBBBBH", entry, 2, 0, 0x1B, 64, 0)  # UNSIGNED64
+    return header + value + sequence
 
 
 # SII words 0x40 onward. The SM records also supply the physical addresses.
@@ -43,14 +47,14 @@ SII_CATEGORIES = (sii_category(41, OUTPUT_SM + INPUT_SM) +
 
 
 def fmmu(logical, physical, access):
-    return struct.pack("<IHBBHBBBBH", logical, 1, 0, 7, physical, 0, access, 1, 0, 0)
+    return struct.pack("<IHBBHBBBBH", logical, PDO_CHANNEL_BYTES, 0, 7, physical, 0, access, 1, 0, 0)
 
 
 PDO_REGISTERS = {
     SM0: OUTPUT_SM,
     SM0 + 8: INPUT_SM,
     FMMU0: fmmu(0, OUTPUT_RAM, 2),
-    FMMU0 + 16: fmmu(1, INPUT_RAM, 1),
+    FMMU0 + 16: fmmu(PDO_CHANNEL_BYTES, INPUT_RAM, 1),
 }
 
 BROADCAST_WRITES = {
@@ -113,6 +117,9 @@ class SyntheticSlave:
         self.primed = False
         self.output = SAFE_OUTPUT
         self.missed_outputs = 0
+        self.pdo_sequence = 0
+        self.pdo_input = None
+        self.safe_pdo_input = None
 
     def enter_safe_op(self, status_code=0):
         self.state = SAFE_OP
@@ -148,17 +155,24 @@ class SyntheticSlave:
     def process_data(self, request):
         ready = ((self.state == SAFE_OP and self.safe_op_observed) or
                  (self.state == OP and self.op_observed)) and not self.al_status_code
-        if ((request.command, request.position, request.register, len(request.data)) != (LRW, 0, 0, 2) or
+        if ((request.command, request.position, request.register, len(request.data)) != (LRW, 0, 0, PDO_BYTES) or
                 not ready):
             raise RuntimeError(f"Unexpected PDO datagram in state {self.state}: {request.frame.hex()}.")
+        output, sequence = PDO_CHANNEL.unpack_from(request.data)
+        if sequence <= self.pdo_sequence:
+            raise RuntimeError(f"PDO sequence did not advance from {self.pdo_sequence} to {sequence}.")
+        self.pdo_sequence = sequence
         if self.state == SAFE_OP:
-            if request.data[0] != SAFE_OUTPUT:
+            if output != SAFE_OUTPUT:
                 raise RuntimeError("SAFE-OP must be primed with the safe output.")
             self.primed = True
         else:
-            self.output = request.data[0]
+            self.output = output
             self.missed_outputs = 0
-        return bytes((request.data[0], self.output ^ 0xa5))
+        self.pdo_input = PDO_CHANNEL.pack(self.output ^ 0xa5, sequence)
+        if self.output == SAFE_OUTPUT:
+            self.safe_pdo_input = self.pdo_input
+        return request.data[:PDO_CHANNEL_BYTES] + self.pdo_input
 
     def read(self, cmd, reg, length):
         if (cmd, reg, length) == (BRD, TYPE, 2):

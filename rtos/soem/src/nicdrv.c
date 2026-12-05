@@ -25,6 +25,17 @@ static struct sockaddr_ll packet_address(int ifindex)
 	};
 }
 
+static int open_packet_socket(int ifindex)
+{
+	const struct sockaddr_ll link = packet_address(ifindex);
+	const int socket = zsock_socket(AF_PACKET, SOCK_RAW, link.sll_protocol);
+	if (socket >= 0 && zsock_bind(socket, (const struct sockaddr *)&link, sizeof(link)) < 0) {
+		zsock_close(socket);
+		return -1;
+	}
+	return socket;
+}
+
 int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
 {
 	if (secondary) {
@@ -43,16 +54,11 @@ int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
 		return 0;
 	}
 	port->ifindex = net_if_get_by_iface(iface);
-	const struct sockaddr_ll link = packet_address(port->ifindex);
-	const int socket = zsock_socket(AF_PACKET, SOCK_RAW, link.sll_protocol);
-	if (socket < 0) {
+	port->socket = open_packet_socket(port->ifindex);
+	if (port->socket < 0) {
 		return 0;
 	}
-	if (zsock_bind(socket, (const struct sockaddr *)&link, sizeof(link)) < 0) {
-		zsock_close(socket);
-		return 0;
-	}
-	port->socket = socket;
+	port->reopening = false;
 	port->lastidx = 0;
 	port->next_pdo_wire_index = EC_MAXBUF;
 	port->rejected_frames = 0;
@@ -82,6 +88,57 @@ int ecx_closenic(ecx_portt *port)
 	return socket < 0 ? 0 : zsock_close(socket);
 }
 
+bool openrt64_soem_reopen(ecx_portt *port)
+{
+	if (port->socket < 0 || port->reopening) {
+		return false;
+	}
+	for (size_t idx = 0; idx < EC_MAXBUF; ++idx) {
+		if (port->rxbufstat[idx] != EC_BUF_EMPTY) {
+			return false;
+		}
+	}
+
+	port->reopening = true;
+	if (ecx_closenic(port) < 0) {
+		return false;
+	}
+	/* Preserve transaction indexes and PDO send timestamps across socket replacement. */
+	port->socket = open_packet_socket(port->ifindex);
+	port->reopen_activity_cycles = k_cycle_get_64();
+	port->reopen_discarded = 0;
+	return port->socket >= 0;
+}
+
+int openrt64_soem_rearm(ecx_portt *port)
+{
+	if (port->socket < 0 || !port->reopening) {
+		return -EINVAL;
+	}
+	for (unsigned int i = 0; i < SOEM_REOPEN_DRAIN_BUDGET; ++i) {
+		const ssize_t received = zsock_recv(port->socket, port->incoming,
+						   sizeof(port->incoming), ZSOCK_MSG_DONTWAIT);
+		const uint64_t now = k_cycle_get_64();
+		if (now < port->reopen_activity_cycles) {
+			return -EIO;
+		}
+		if (received >= 0) {
+			++port->reopen_discarded;
+			port->reopen_activity_cycles = now;
+			continue;
+		}
+		if (errno != EAGAIN) {
+			return -EIO;
+		}
+		if (now - port->reopen_activity_cycles < k_ms_to_cyc_ceil64(SOEM_REOPEN_QUIET_MS)) {
+			return -EAGAIN;
+		}
+		port->reopening = false;
+		return 0;
+	}
+	return -EAGAIN;
+}
+
 void ecx_setbufstat(ecx_portt *port, uint8 idx, int state)
 {
 	port->rxbufstat[idx] = state;
@@ -99,6 +156,9 @@ uint8 ecx_getindex(ecx_portt *port)
 
 int ecx_outframe_red(ecx_portt *port, uint8 idx)
 {
+	if (port->socket < 0 || port->reopening) {
+		return -1;
+	}
 	uint8_t *frame = port->txbuf[idx];
 	const size_t length = port->txbuflength[idx];
 	const size_t wire_bytes = MAX(length, MIN_FRAME_BYTES);

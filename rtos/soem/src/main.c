@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
+#include <errno.h>
 #include <soem/soem.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/sys_io.h>
 
@@ -9,6 +11,7 @@ enum {
 	LOSS_TIMEOUT_US = 80000,
 	UNTOUCHED = 0x5a5a,
 	PDO_EXPECTED_WKC = 3,
+	PDO_CHANNEL_BYTES = 1 + sizeof(uint64_t),
 	PDO_REPEATED_CYCLES = OPENRT64_SOEM_TIMING ? 24 : 256,
 	PDO_LOSS_LIMIT = 3,
 	PDO_SAFE_OUTPUT = 0,
@@ -32,8 +35,10 @@ BUILD_ASSERT(!OPENRT64_SOEM_TIMING ||
 	      (CONFIG_SYS_CLOCK_TICKS_PER_SEC * PDO_PERIOD_US) % USEC_PER_SEC == 0));
 
 static ecx_contextt context;
-/* The only mapped peer is the fixture with one byte in each direction. */
-static uint8_t io_map[2];
+/* Each direction has one value byte followed by a little-endian sequence. */
+static uint8_t io_map[2 * PDO_CHANNEL_BYTES];
+static uint64_t pdo_sequence;
+static unsigned int pdo_sequence_mismatches;
 
 struct pdo_sample {
 	uint8_t value;
@@ -56,6 +61,7 @@ struct pdo_recovery {
 	bool safe_op;
 	unsigned int attempts;
 	int prime_wkc[PDO_PRIME_ATTEMPTS];
+	bool prime_fresh[PDO_PRIME_ATTEMPTS];
 	bool op;
 	int safe_output_wkc;
 	struct pdo_sample safe_input;
@@ -140,14 +146,30 @@ static int exchange_pdo(struct pdo_sample *sample, uint8_t output, int timeout_u
 {
 	const ec_slavet *slave = &context.slavelist[1];
 	sample->fresh = false;
+	if (pdo_sequence == UINT64_MAX) {
+		return EC_NOFRAME;
+	}
+	const uint64_t sequence = ++pdo_sequence;
 	*slave->outputs = output;
+	sys_put_le64(sequence, slave->outputs + 1);
 	const int sent = ecx_send_processdata(&context);
 	const int wkc = ecx_receive_processdata(&context, timeout_us);
 	if (sent > 0 && wkc == PDO_EXPECTED_WKC) {
-		sample->value = *slave->inputs;
-		sample->fresh = true;
+		if (sys_get_le64(slave->inputs + 1) == sequence) {
+			sample->value = *slave->inputs;
+			sample->fresh = true;
+		} else {
+			++pdo_sequence_mismatches;
+		}
 	}
 	return wkc;
+}
+
+static void inhibit_pdo(struct pdo_loop *loop)
+{
+	loop->output_inhibited = true;
+	loop->sample.fresh = false;
+	*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
 }
 
 static void record_pdo_sample(struct pdo_loop *loop, const struct pdo_sample *sample)
@@ -157,8 +179,7 @@ static void record_pdo_sample(struct pdo_loop *loop, const struct pdo_sample *sa
 		loop->sample.value = sample->value;
 		loop->invalid_cycles = 0;
 	} else if (++loop->invalid_cycles == PDO_LOSS_LIMIT) {
-		loop->output_inhibited = true;
-		*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
+		inhibit_pdo(loop);
 	}
 }
 
@@ -265,6 +286,7 @@ static bool perform_pdo_recovery(int64_t deadline, struct pdo_recovery *trace, b
 		}
 		struct pdo_sample probe = { 0 };
 		trace->prime_wkc[i] = exchange_pdo(&probe, PDO_SAFE_OUTPUT, wait_us);
+		trace->prime_fresh[i] = probe.fresh;
 		++trace->attempts;
 		if (probe.fresh && probe.value == PDO_SAFE_INPUT) {
 			break;
@@ -304,7 +326,7 @@ static bool recover_pdo(struct pdo_loop *loop, int budget_us, const char *phase)
 	}
 	for (unsigned int i = 0; i < trace.attempts; ++i) {
 		printk("SOEM pdo_reprime attempt=%u working_counter=%d fresh=%u\n", i + 1,
-		       trace.prime_wkc[i], trace.prime_wkc[i] == PDO_EXPECTED_WKC);
+		       trace.prime_wkc[i], (unsigned int)trace.prime_fresh[i]);
 	}
 	if (trace.op) {
 		printk("SOEM reentered_op state=0x08 al_status=0x0008 al_status_code=0x0000\n");
@@ -422,6 +444,83 @@ static bool check_pdo_reuse_holdoff(struct pdo_loop *loop)
 	}
 	port->pdo_reuse_holdoff_cycles = lab_holdoff;
 	return recovered;
+}
+
+static bool check_pdo_socket_reopen(struct pdo_loop *loop)
+{
+	ecx_portt *const port = &context.port;
+	const uint8_t resumed = 0x2d;
+	const uint8_t last_input = loop->sample.value;
+	inhibit_pdo(loop);
+	if (!request_slave_state("reopen_safe_op", EC_STATE_SAFE_OP, EC_STATE_SAFE_OP)) {
+		return false;
+	}
+
+	const uint8_t next_index = port->next_pdo_wire_index;
+	const uint8_t last_control_index = port->lastidx;
+	const uint64_t last_tx = port->pdo_last_tx_cycles[next_index - EC_MAXBUF];
+	if (!openrt64_soem_reopen(port) || port->lastidx != last_control_index ||
+	    port->next_pdo_wire_index != next_index ||
+	    port->pdo_last_tx_cycles[next_index - EC_MAXBUF] != last_tx) {
+		return false;
+	}
+	const uint64_t started = port->reopen_activity_cycles;
+	struct pdo_sample probe = { 0 };
+	/* Exercise the port gate separately from the application output inhibition. */
+	const bool blocked = exchange_pdo(&probe, PDO_SAFE_OUTPUT, EC_TIMEOUTRET3) == EC_NOFRAME &&
+			     !probe.fresh && port->next_pdo_wire_index == next_index &&
+			     check_pdo_held(loop, resumed, last_input);
+	if (!blocked) {
+		return false;
+	}
+
+	const int64_t deadline = monotonic_us() + USEC_PER_SEC;
+	int result = -EAGAIN;
+	while (result == -EAGAIN && monotonic_us() < deadline) {
+		result = openrt64_soem_rearm(port);
+		if (result == -EAGAIN) {
+			k_msleep(1);
+		}
+	}
+	const uint64_t now = k_cycle_get_64();
+	const uint64_t quiet_us = k_cyc_to_us_floor64(now - MIN(now, port->reopen_activity_cycles));
+	const uint64_t elapsed_us = k_cyc_to_us_floor64(now - MIN(now, started));
+	printk("SOEM pdo_socket_reopen result=%d blocked=%u drained=%u quiet_us=%llu elapsed_us=%llu "
+	       "next_index=%u\n", result, (unsigned int)blocked, port->reopen_discarded,
+	       (unsigned long long)quiet_us, (unsigned long long)elapsed_us, (unsigned int)next_index);
+	return result == 0 && monotonic_us() <= deadline && port->reopen_discarded > 0 &&
+	       quiet_us >= SOEM_REOPEN_QUIET_MS * USEC_PER_MSEC && check_pdo_held(loop, resumed, last_input) &&
+	       recover_pdo(loop, PDO_RECOVERY_BUDGET_US, NULL) && !loop->sample.fresh &&
+	       loop->sample.value == last_input &&
+	       check_pdo_cycle(loop, "resumed_after_socket_reopen", resumed, PDO_EXPECTED_WKC,
+			       resumed ^ 0xa5, resumed ^ 0xa5);
+}
+
+static bool check_pdo_sequence(struct pdo_loop *loop)
+{
+	const uint8_t last_input = loop->sample.value;
+	const unsigned int before = pdo_sequence_mismatches;
+	const uint8_t resumed = 0x4e;
+	for (unsigned int i = 0; i < PDO_LOSS_LIMIT; ++i) {
+		/* A complete WKC cannot make an old application sample fresh. */
+		if (run_pdo_cycle(loop, 0x41 + i, REPLY_TIMEOUT_US) != PDO_EXPECTED_WKC ||
+		    loop->sample.fresh || loop->sample.value != last_input ||
+		    pdo_sequence_mismatches - before != i + 1 || loop->invalid_cycles != i + 1) {
+			return false;
+		}
+	}
+	if (!check_pdo_held(loop, resumed, last_input)) {
+		return false;
+	}
+
+	const bool recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US, NULL);
+	const unsigned int mismatches = pdo_sequence_mismatches - before;
+	printk("SOEM pdo_sequence stale_application=%u stale_prime=%u recovered=%u\n",
+	       PDO_LOSS_LIMIT, mismatches - PDO_LOSS_LIMIT, (unsigned int)recovered);
+	return recovered && mismatches == PDO_LOSS_LIMIT + 1U && !loop->sample.fresh &&
+	       loop->sample.value == last_input &&
+	       check_pdo_cycle(loop, "resumed_after_stale_sequence", resumed, PDO_EXPECTED_WKC,
+			       resumed ^ 0xa5, resumed ^ 0xa5);
 }
 
 static bool check_late_pdo_status(struct pdo_loop *loop)
@@ -622,10 +721,10 @@ static bool check_pdo(void)
 	printk("SOEM pdo_map bytes=%d outputs=%u inputs=%u segments=%u expected_wkc=%d\n",
 	       size, (unsigned int)group->Obytes, (unsigned int)group->Ibytes,
 	       (unsigned int)group->nsegments, expected_wkc);
-	if (size != (int)sizeof(io_map) || group->Obytes != 1 || group->Ibytes != 1 ||
+	if (size != (int)sizeof(io_map) || group->Obytes != PDO_CHANNEL_BYTES || group->Ibytes != PDO_CHANNEL_BYTES ||
 	    group->nsegments != 1 || group->IOsegment[0] != sizeof(io_map) ||
 	    expected_wkc != PDO_EXPECTED_WKC || group->hasdc || group->blockLRW ||
-	    slave->outputs != &io_map[0] || slave->inputs != &io_map[1] ||
+	    slave->outputs != &io_map[0] || slave->inputs != &io_map[PDO_CHANNEL_BYTES] ||
 	    !check_slave_state("safe_op", EC_STATE_SAFE_OP)) {
 		return false;
 	}
@@ -665,7 +764,9 @@ static bool check_pdo(void)
 		       faults;
 	}
 	const bool holdoff = valid_cycles == PDO_REPEATED_CYCLES && check_pdo_reuse_holdoff(&loop);
-	const bool watchdog = holdoff && check_pdo_outage(&loop, "watchdog_loss", 0x31, 0x4b, true,
+	const bool reopened = holdoff && check_pdo_socket_reopen(&loop);
+	const bool fresh_sequence = reopened && check_pdo_sequence(&loop);
+	const bool watchdog = fresh_sequence && check_pdo_outage(&loop, "watchdog_loss", 0x31, 0x4b, true,
 							 REPLY_TIMEOUT_US, 0);
 	const bool reply_loss = watchdog && check_pdo_outage(&loop, "reply_loss", 0x61, 0x6b, true,
 						   PDO_RECOVERY_BUDGET_US, PDO_LOSS_LIMIT);
