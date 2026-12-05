@@ -28,6 +28,8 @@ enum {
 	PDO_WAIT_GUARD_US = 2 * USEC_PER_SEC / CONFIG_SYS_CLOCK_TICKS_PER_SEC,
 	PDO_RECOVERY_BUDGET_US = 20000,
 	PDO_TIMING_SLOTS = 64,
+	PDO_WARMUP_EXCHANGES = 3,
+	PDO_WARMUP_BUDGET_US = 2000,
 	PDO_OVERRUN_SLOT = 8,
 	PDO_OVERRUN_US = 2 * PDO_PERIOD_US,
 	PDO_REUSE_TEST_HOLDOFF_US = 2 * USEC_PER_SEC,
@@ -632,9 +634,32 @@ static void measure_pdo_slot(struct pdo_loop *loop, struct pdo_slot *sample, int
 	record_pdo_sample(loop, &probe);
 }
 
+static bool warm_up_pdo(struct pdo_loop *loop, const char *phase)
+{
+	inhibit_pdo(loop);
+	/* Keep the scheduled output inhibited until every safe exchange is verified. */
+	struct pdo_loop warmup = { 0 };
+	const int64_t budget_cycles = k_us_to_cyc_ceil64(PDO_WARMUP_BUDGET_US);
+	for (unsigned int i = 0; i < PDO_WARMUP_EXCHANGES; ++i) {
+		struct pdo_slot slot = { .wkc = EC_NOFRAME };
+		slot.start_cycles = k_cycle_get_64();
+		measure_pdo_slot(&warmup, &slot, slot.start_cycles + budget_cycles, PDO_SAFE_OUTPUT, false);
+		if (!slot.fresh) {
+			printk("PDO WARMUP %s failed attempt=%u wkc=%d bad_payload=%u\n",
+			       phase, i + 1, slot.wkc, (unsigned int)slot.bad_payload);
+			return false;
+		}
+	}
+	*loop = warmup;
+	return true;
+}
+
 static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 {
 	const char *name = inject_faults ? "fault" : "nominal";
+	if (OPENRT64_SOEM_WARMUP && !warm_up_pdo(loop, name)) {
+		return false;
+	}
 	const uint8_t first_output = inject_faults ? 0x80 : 0x20;
 	const int64_t cycles_per_tick = sys_clock_hw_cycles_per_sec() / CONFIG_SYS_CLOCK_TICKS_PER_SEC;
 	const int64_t period_cycles = PDO_PERIOD_TICKS * cycles_per_tick;
@@ -737,12 +762,12 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 		pdo_slots[PDO_OVERRUN_SLOT].action == PDO_EXCHANGED;
 	printk("PDO TIMING %s wait=%s slots=%u fresh=%u late=%u skipped=%u early=%u inhibited=%u "
 	       "no_budget=%u no_frame=%u wrong_wkc=%u overrun_injected=%u "
-	       "max_release_error_ns=%lld goal=%s period_us=%u receive_guard_us=%u jitter_limit_ns=%u\n",
+	       "max_release_error_ns=%lld goal=%s period_us=%u receive_guard_us=%u jitter_limit_ns=%u warmup=%u\n",
 	       name, OPENRT64_SOEM_SPIN_RELEASE ? "spin" : "sleep", PDO_TIMING_SLOTS,
 	       fresh, late, skipped, early, inhibited, no_budget, no_frame, wrong_wkc,
 	       (unsigned int)overrun_injected,
 	       (long long)max_release_error, met ? "MET" : "MISSED", PDO_PERIOD_US, PDO_WAIT_GUARD_US,
-	       PDO_JITTER_LIMIT_NS);
+	       PDO_JITTER_LIMIT_NS, OPENRT64_SOEM_WARMUP ? PDO_WARMUP_EXCHANGES : 0);
 	return recovered && bad_payload == 0;
 }
 

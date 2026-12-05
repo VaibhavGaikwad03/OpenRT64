@@ -19,6 +19,7 @@ from ethercat_slave import (ACK, ALCTL, ALSTAT, AL_SM_WATCHDOG, BWR, BRD, DLALIA
 PDO_RX_FRAME_BUDGET = 4
 PDO_WIRE_INDEX_FIRST = 16
 PDO_WIRE_INDEX_COUNT = 256 - PDO_WIRE_INDEX_FIRST
+PDO_WARMUP_EXCHANGES = 3
 
 
 def receive_frame(peer):
@@ -78,7 +79,7 @@ def next_transaction(peer, previous, used_indices, retry_reply=None):
         return request
 
 
-def exchange_soem(peer, *, timing=False, fixture_log=None, previous_boot_prime=None):
+def exchange_soem(peer, *, timing=False, warmup=False, fixture_log=None, previous_boot_prime=None):
     first = receive_request(peer)
     used_indices = {first[17]}
     reply = status_reply(first, 2, 1)
@@ -99,8 +100,10 @@ def exchange_soem(peer, *, timing=False, fixture_log=None, previous_boot_prime=N
     fixture_trace = []
     try:
         if timing:
-            previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=False)
-            previous = exchange_pdo_timing(peer, slave, previous, fixture_trace, inject_faults=True)
+            previous = exchange_pdo_timing(peer, slave, previous, fixture_trace,
+                                           inject_faults=False, warmup=warmup)
+            previous = exchange_pdo_timing(peer, slave, previous, fixture_trace,
+                                           inject_faults=True, warmup=warmup)
         else:
             previous = exchange_pdo_reuse_holdoff(peer, slave, previous)
             previous = exchange_pdo_socket_reopen(peer, slave, previous)
@@ -414,11 +417,12 @@ def trace_timing_frame(peer, trace, phase, request, received_ns, *, slot=None, r
         row["sent_ns"] = time.perf_counter_ns()
 
 
-def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
+def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, warmup):
     first = 0x80 if inject_faults else 0x20
     phase = "fault" if inject_faults else "nominal"
     previous_slot = -1
     exchanges = dropped = low_wkc = 0
+    warmed = 0
     recovering = False
     safe_prime = False
     for _ in range(128):
@@ -430,6 +434,14 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
             continue
         previous = frame
         request = Datagram.parse(frame)
+        if warmup and warmed < PDO_WARMUP_EXCHANGES:
+            if request.command != LRW or request.data[:1] != bytes((SAFE_OUTPUT,)) or slave.state != OP:
+                raise RuntimeError(f"Expected a zero-output OP exchange before the {phase} phase.")
+            data = slave.process_data(request)
+            trace_timing_frame(peer, fixture_trace, phase, request, received_ns,
+                               reply=request.reply(data, 3), action="warmup")
+            warmed += 1
+            continue
         if request.command != LRW:
             if not recovering and (request.command, request.register) != (FPRD, ALSTAT):
                 raise RuntimeError(f"Unexpected control request during the {phase} PDO phase.")
@@ -448,7 +460,7 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults):
             trace_timing_frame(peer, fixture_trace, phase, request, received_ns, reply=request.reply(data, 3))
             if slave.state == OP:
                 print(f"SOEM fixture timing {phase} exchanges={exchanges} dropped={dropped} "
-                      f"low_wkc={low_wkc} safe_recovery=1.", flush=True)
+                      f"low_wkc={low_wkc} safe_recovery=1 warmup={warmed}.", flush=True)
                 return previous
             continue
 

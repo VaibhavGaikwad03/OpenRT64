@@ -178,6 +178,8 @@ def main():
                         help="compare tick-sleep releases in the SOEM timing guest")
     parser.add_argument("--soem-period-us", type=int, choices=(100, 1000), default=1000,
                         help="scheduled SOEM timing period in microseconds (default: 1000)")
+    parser.add_argument("--soem-warmup", action="store_true",
+                        help="verify three zero-output exchanges before each SOEM timing phase")
     max_workers = os.cpu_count() or 1
     parser.add_argument("--soem-load-workers", type=int, default=0, metavar="N",
                         help=f"CPU load workers per SOEM timing boot (0 to {max_workers})")
@@ -188,6 +190,8 @@ def main():
         parser.error("--soem-sleep-release requires --target soem-timing")
     if args.soem_period_us != 1000 and args.target != "soem-timing":
         parser.error("A 100 us period requires --target soem-timing")
+    if args.soem_warmup and args.target != "soem-timing":
+        parser.error("--soem-warmup requires --target soem-timing")
     if not 0 <= args.soem_load_workers <= max_workers:
         parser.error(f"--soem-load-workers must be between 0 and {max_workers}")
     if args.soem_load_workers and args.target != "soem-timing":
@@ -230,9 +234,12 @@ def main():
             name += "-100us"
         if args.soem_sleep_release:
             name += "-sleep"
+        if args.soem_warmup:
+            name += "-warmup"
         build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
                       f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
                       f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
+                      f"-DOPENRT64_SOEM_WARMUP={'ON' if args.soem_warmup else 'OFF'}",
                       f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
         if fast:
             build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")
@@ -260,7 +267,7 @@ def main():
                 with cpu_load(args.soem_load_workers):
                     startup_prime = run_ethernet(
                         guest_command(images, "1", rdrand=True), log, QEMU_PASS_STATUS,
-                        partial(exchange_soem, timing=timing, fixture_log=fixture_log,
+                        partial(exchange_soem, timing=timing, warmup=args.soem_warmup, fixture_log=fixture_log,
                                 previous_boot_prime=previous_boot_prime), marker, thread_log=thread_log)
                     if not timing:
                         previous_boot_prime = startup_prime

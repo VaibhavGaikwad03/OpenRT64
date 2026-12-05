@@ -346,6 +346,28 @@ On 5 December 2026, all five final QEMU boots captured both phases. The guest su
 
 An additional host-traced boot captured valid guest and host logs. Neither phase had matched timed replies, so packet-based clock alignment was unresolved. See `logs/soem-100us-timing.log`, `logs/soem-slot-budget-1ms.log`, `logs/soem-slot-budget-functional.log`, `logs/soem-slot-budget-audit.log` and `logs/soem-timing-100us-host-01.log`. The captures characterize the QEMU and Windows loopback path. Physical EtherCAT timing at both periods remains unqualified.
 
+#### Zero-output warm-up before timing
+
+Run both variants with the same period and collect their separate logs.
+
+```powershell
+& $py .\tools\qemu\run.py --target soem-timing --soem-period-us 100 --repeat 5
+& $py .\tools\qemu\run.py --target soem-timing --soem-period-us 100 --soem-warmup --repeat 5
+```
+
+The optional warm-up uses the timed transmit and receive path to exchange three zero-output PDOs before each nominal or fault phase. Each safe exchange has a 2 ms deadline and must return a fresh safe input. The guest holds scheduled output inhibited during these exchanges and aborts the phase if any one fails. The fixture checks the zero outputs independently. The scheduled release grid starts after warm-up and the timing summary counts only its measured slots. The `-warmup` log suffix identifies the variant and the summary records the number of successful preparatory exchanges.
+
+On 5 December 2026, the five 100 µs boots per variant produced the following results. The first-slot transmit count uses the guest transmit trace, and the fresh sample count includes all emitted nominal phases.
+
+| Warm-up | Complete captures | First nominal slot preparation | First nominal slot transmitted | Fresh nominal samples |
+| --- | ---: | ---: | ---: | ---: |
+| Disabled | 5/5 | 89.5–160.9 µs, median 93.4 µs | 0/5 | 0/320 |
+| Enabled | 4/5 | 55.6–84.5 µs, median 78.0 µs | 3/5 | 0/320 |
+
+The three warmed first-slot sends took 67.2–70.7 µs after preparation. One warmed boot emitted both traces and failed to confirm the final zero-output reply in OP during fault-phase recovery. At 1 ms, all three warmed boots captured both phases and delivered 190 of 192 nominal samples. All three exceeded the 10 µs release jitter goal. Three functional regression boots passed.
+
+The trace audit checked 1,664 slots. In two negative controls, the fixture returned WKC 2 or a wrong input value with WKC 3 on the second warm-up attempt. Both guests aborted before transmitting any scheduled output. See `logs/soem-warmup-100us.log`, `logs/soem-warmup-control-100us.log`, `logs/soem-warmup-1ms.log`, `logs/soem-warmup-functional.log` and `logs/soem-warmup-audit.log`.
+
 ### Scheduled PDO exchange at 1 ms
 
 ```powershell
