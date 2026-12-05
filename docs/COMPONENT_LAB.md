@@ -327,6 +327,25 @@ All three scheduled PDO boots captured valid traces with 64 fresh nominal sample
 
 A target slave needs a compatible PDO mapping and firmware that binds the boot identifier and sequence to the input it produces. Physical restart and response lifetime, and behavior after restoring a VM snapshot, remain unqualified.
 
+### Scheduled PDO exchange at 100 µs
+
+```powershell
+& $py .\tools\qemu\run.py --target soem-timing --soem-period-us 100 --clean --repeat 5
+$logs = Join-Path $lab 'logs'
+$fastLogs = (Get-ChildItem -LiteralPath $logs -Filter 'soem-timing-100us-*.log').FullName
+& $py .\tools\qemu\correlate_pdo.py @fastLogs
+```
+
+The 100 µs profile uses a 100 kHz Zephyr tick and runs 64 slots per phase on an absolute HPET grid with 100 µs spacing. It uses the same emulated Ethernet path as the 1 ms profile and measures against a release jitter target strictly below 1 µs. The fault phase adds 200 µs of work if the overrun slot executes. The guest recovers through zero-output exchanges in SAFE-OP and OP.
+
+Both timing profiles reserve the final two ticks of each slot. The guest checks the resulting absolute cutoff before issuing a transmit, and the receive loop uses that same cutoff after preparation and transmission have spent part of the budget. The receive and completion checks also apply when earlier work runs long. A dispatched slot whose preparation reaches the cutoff records `no_budget`, leaves the wire index available, and contributes to the existing missed-sample limit. The trace analyzer checks the configured release grid and the transmit admission and matched reply timestamps when the log contains the cutoff parameters.
+
+A preliminary five-boot run with only the receive cutoff measured 101.7–153.1 µs of preparation in the first nominal slot. The fixture observed the first request on all five boots and every nominal sample missed the 100 µs deadline. This led to adding the pre-transmit cutoff. The original run is preserved under `logs/soem-100us-before-transmit-cutoff`.
+
+On 5 December 2026, all five final QEMU boots captured both phases. The guest suppressed the first nominal transmission on each boot after its 80 µs cutoff passed. No nominal slot delivered fresh input within the 100 µs deadline (0 of 320). All ten phase-end recovery sequences completed. At 1 ms all three regression boots delivered all 192 nominal samples on time. Two met the 10 µs jitter goal and one reached 59.0 µs. Three functional boots passed. The trace audit checked 1,024 slots across both periods, accepted the legacy 1 ms format, and rejected mislabelled grids and timestamps outside the cutoff.
+
+An additional host-traced boot captured valid guest and host logs. Neither phase had matched timed replies, so packet-based clock alignment was unresolved. See `logs/soem-100us-timing.log`, `logs/soem-slot-budget-1ms.log`, `logs/soem-slot-budget-functional.log`, `logs/soem-slot-budget-audit.log` and `logs/soem-timing-100us-host-01.log`. The captures characterize the QEMU and Windows loopback path. Physical EtherCAT timing at both periods remains unqualified.
+
 ### Scheduled PDO exchange at 1 ms
 
 ```powershell

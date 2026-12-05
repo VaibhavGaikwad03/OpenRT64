@@ -11,7 +11,6 @@ from ethercat_slave import ALSTAT, FPRD
 
 # The pinned QEMU HPET ticks every 10 ns.
 HPET_TICK_NS = 10
-SLOT_NS = 1_000_000
 
 
 def phase_rows(lines, prefix, phase):
@@ -22,22 +21,43 @@ def phase_rows(lines, prefix, phase):
 
 def slots_for(lines, phase):
     trace = phase_rows(lines, "TRACE", phase)
-    stages = {row["slot"]: row for row in phase_rows(lines, "STAGES", phase)}
-    if len(trace) < 64 or len(stages) < 64:
+    stage_rows = phase_rows(lines, "STAGES", phase)
+    if len(trace) < 64 or len(stage_rows) < 64:
         return {}
+    stages = {row["slot"]: row for row in stage_rows}
+    if len(stages) != len(stage_rows):
+        raise ValueError("Duplicate slot in the guest stage trace.")
+    summaries = phase_rows(lines, "TIMING", phase)
+    # Older timing captures do not record the period and used a 1 ms grid.
+    period_us = int(summaries[0].get("period_us", 1000)) if summaries else 1000
+    if len(summaries) > 1 or period_us not in (100, 1000):
+        raise ValueError("Unexpected timing phase summary or period.")
+    receive_cutoff_ns = None
+    if summaries and "receive_guard_us" in summaries[0]:
+        guard_us = int(summaries[0]["receive_guard_us"])
+        if not 0 < guard_us < period_us:
+            raise ValueError("Receive guard is outside the slot.")
+        receive_cutoff_ns = (period_us - guard_us) * 1000
     slots = {}
     for row in trace:
         slot = int(row["slot"])
         entry = {**row, **stages[row["slot"]]}
         if slot in slots or entry["slot"] != str(len(slots)):
             raise ValueError("Unexpected order or duplicate in the guest slot trace.")
+        if receive_cutoff_ns is not None:
+            start, prepare, send, receive = (int(entry[key]) for key in
+                                             ("start_error_ns", "prepare_ns", "send_ns", "receive_ns"))
+            if send >= 0 and (min(start, prepare) < 0 or start + prepare >= receive_cutoff_ns):
+                raise ValueError(f"{phase} slot {slot} sent after the slot cutoff.")
+            if receive >= 0 and (send < 0 or start + prepare + send + receive >= receive_cutoff_ns):
+                raise ValueError(f"{phase} slot {slot} matched a reply after the slot cutoff.")
         slots[slot] = entry
     if (
         len(slots) != 64 or len(stages) != 64 or
         any((int(row["release_cycles"]) - int(slots[0]["release_cycles"])) * HPET_TICK_NS !=
-            slot * SLOT_NS for slot, row in slots.items())
+            slot * period_us * 1000 for slot, row in slots.items())
     ):
-        raise ValueError("Guest trace does not match the pinned 1 ms HPET grid.")
+        raise ValueError(f"Guest trace does not match the {period_us} us HPET grid.")
     return slots
 
 

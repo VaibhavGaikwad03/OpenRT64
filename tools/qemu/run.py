@@ -176,6 +176,8 @@ def main():
                         help="number of periodic or SOEM guest boots")
     parser.add_argument("--soem-sleep-release", action="store_true",
                         help="compare tick-sleep releases in the SOEM timing guest")
+    parser.add_argument("--soem-period-us", type=int, choices=(100, 1000), default=1000,
+                        help="scheduled SOEM timing period in microseconds (default: 1000)")
     max_workers = os.cpu_count() or 1
     parser.add_argument("--soem-load-workers", type=int, default=0, metavar="N",
                         help=f"CPU load workers per SOEM timing boot (0 to {max_workers})")
@@ -184,6 +186,8 @@ def main():
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
+    if args.soem_period_us != 1000 and args.target != "soem-timing":
+        parser.error("A 100 us period requires --target soem-timing")
     if not 0 <= args.soem_load_workers <= max_workers:
         parser.error(f"--soem-load-workers must be between 0 and {max_workers}")
     if args.soem_load_workers and args.target != "soem-timing":
@@ -221,19 +225,25 @@ def main():
     if args.target in ("soem", "soem-timing"):
         timing = args.target == "soem-timing"
         name = args.target if timing else "soem-zephyr"
+        fast = args.soem_period_us == 100
+        if fast:
+            name += "-100us"
         if args.soem_sleep_release:
             name += "-sleep"
-        images = build(ROOT / "rtos" / "soem", LAB / name, args.clean,
-                       ("-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
-                        f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
-                        f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}"),
+        build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
+                      f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
+                      f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
+                      f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
+        if fast:
+            build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")
+        images = build(ROOT / "rtos" / "soem", LAB / name, args.clean, build_args,
                        conf="../raw_ethernet/prj.conf")
         log_name = f"{name}-load{args.soem_load_workers}" if args.soem_load_workers else name
         if args.soem_host_trace:
             log_name += "-host"
         if timing:
-            print(f"SOEM timing load_workers={args.soem_load_workers} logical_cpus={max_workers}",
-                  flush=True)
+            print(f"SOEM timing period_us={args.soem_period_us} load_workers={args.soem_load_workers} "
+                  f"logical_cpus={max_workers}", flush=True)
         failed = 0
         previous_boot_prime = None
         for index in range(1, args.repeat + 1):

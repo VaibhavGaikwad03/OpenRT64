@@ -22,19 +22,20 @@ enum {
 	PDO_PRIME_ATTEMPTS = 2,
 	PDO_SESSION_ATTEMPTS = 10,
 	AL_SM_WATCHDOG = 0x001b,
-	PDO_PERIOD_US = 1000,
+	PDO_PERIOD_US = OPENRT64_SOEM_PERIOD_US,
 	PDO_PERIOD_TICKS = CONFIG_SYS_CLOCK_TICKS_PER_SEC * PDO_PERIOD_US / USEC_PER_SEC,
-	PDO_JITTER_LIMIT_NS = 10000,
+	PDO_JITTER_LIMIT_NS = PDO_PERIOD_US == 100 ? 1000 : 10000,
 	PDO_WAIT_GUARD_US = 2 * USEC_PER_SEC / CONFIG_SYS_CLOCK_TICKS_PER_SEC,
 	PDO_RECOVERY_BUDGET_US = 20000,
 	PDO_TIMING_SLOTS = 64,
 	PDO_OVERRUN_SLOT = 8,
-	PDO_OVERRUN_US = 2000,
+	PDO_OVERRUN_US = 2 * PDO_PERIOD_US,
 	PDO_REUSE_TEST_HOLDOFF_US = 2 * USEC_PER_SEC,
 };
 
 BUILD_ASSERT(!OPENRT64_SOEM_TIMING ||
-	     (IS_ENABLED(CONFIG_HPET_TIMER) && IS_ENABLED(CONFIG_TICKLESS_KERNEL) &&
+	     ((PDO_PERIOD_US == 100 || PDO_PERIOD_US == 1000) && PDO_PERIOD_TICKS > 2 &&
+	      IS_ENABLED(CONFIG_HPET_TIMER) && IS_ENABLED(CONFIG_TICKLESS_KERNEL) &&
 	      IS_ENABLED(CONFIG_TIMEOUT_64BIT) &&
 	      (CONFIG_SYS_CLOCK_TICKS_PER_SEC * PDO_PERIOD_US) % USEC_PER_SEC == 0));
 
@@ -605,18 +606,22 @@ static void measure_pdo_slot(struct pdo_loop *loop, struct pdo_slot *sample, int
 			    uint8_t output, bool overrun)
 {
 	struct pdo_sample probe = { 0 };
-	const int64_t available = k_cyc_to_us_floor64(deadline - sample->start_cycles);
 	if (loop->output_inhibited) {
 		sample->action = PDO_INHIBITED;
 		return;
 	}
-	if (available <= PDO_WAIT_GUARD_US) {
+	const int64_t cutoff_us = (int64_t)k_cyc_to_us_floor64(deadline) - PDO_WAIT_GUARD_US;
+	const int64_t available = cutoff_us - (int64_t)k_cyc_to_us_floor64(sample->start_cycles);
+	if (available <= 0) {
 		sample->action = PDO_NO_BUDGET;
 	} else {
+		sample->nic.slot_cutoff_us = cutoff_us;
 		context.port.pdo_timing = &sample->nic;
-		sample->wkc = exchange_pdo(&probe, output, available - PDO_WAIT_GUARD_US);
+		sample->wkc = exchange_pdo(&probe, output, available);
 		context.port.pdo_timing = NULL;
-		if (overrun) {
+		if (sample->nic.send_cutoff) {
+			sample->action = PDO_NO_BUDGET;
+		} else if (overrun) {
 			k_busy_wait(PDO_OVERRUN_US);
 		}
 	}
@@ -675,7 +680,7 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 				 inject_faults && i == PDO_OVERRUN_SLOT);
 	}
 
-	/* Retain control-plane work outside the measured 1 ms release grid. */
+	/* Retain control-plane work outside the measured release grid. */
 	loop->output_inhibited = true;
 	loop->sample.fresh = false;
 	*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
@@ -732,11 +737,12 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 		pdo_slots[PDO_OVERRUN_SLOT].action == PDO_EXCHANGED;
 	printk("PDO TIMING %s wait=%s slots=%u fresh=%u late=%u skipped=%u early=%u inhibited=%u "
 	       "no_budget=%u no_frame=%u wrong_wkc=%u overrun_injected=%u "
-	       "max_release_error_ns=%lld goal=%s\n",
+	       "max_release_error_ns=%lld goal=%s period_us=%u receive_guard_us=%u jitter_limit_ns=%u\n",
 	       name, OPENRT64_SOEM_SPIN_RELEASE ? "spin" : "sleep", PDO_TIMING_SLOTS,
 	       fresh, late, skipped, early, inhibited, no_budget, no_frame, wrong_wkc,
 	       (unsigned int)overrun_injected,
-	       (long long)max_release_error, met ? "MET" : "MISSED");
+	       (long long)max_release_error, met ? "MET" : "MISSED", PDO_PERIOD_US, PDO_WAIT_GUARD_US,
+	       PDO_JITTER_LIMIT_NS);
 	return recovered && bad_payload == 0;
 }
 

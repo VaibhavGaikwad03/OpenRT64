@@ -52,9 +52,11 @@ target_include_directories(app SYSTEM PRIVATE
 target_sources(app PRIVATE src/main.c src/nicdrv.c src/osal.c)
 option(OPENRT64_SOEM_TIMING "Run scheduled PDO timing measurements" OFF)
 option(OPENRT64_SOEM_SPIN_RELEASE "Use HPET busy wait for scheduled PDO releases" ON)
+set(OPENRT64_SOEM_PERIOD_US 1000 CACHE STRING "Scheduled PDO period in microseconds")
 target_compile_definitions(app PRIVATE
   OPENRT64_SOEM_TIMING=$<BOOL:${OPENRT64_SOEM_TIMING}>
   OPENRT64_SOEM_SPIN_RELEASE=$<BOOL:${OPENRT64_SOEM_SPIN_RELEASE}>
+  OPENRT64_SOEM_PERIOD_US=${OPENRT64_SOEM_PERIOD_US}
 )
 target_compile_options(app PRIVATE -Wall -Wextra -Werror)
 

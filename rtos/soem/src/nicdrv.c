@@ -164,10 +164,13 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 	const size_t wire_bytes = MAX(length, MIN_FRAME_BYTES);
 	uint8_t *datagram = frame + ETH_HEADERSIZE;
 	const size_t index_offset = offsetof(ec_comt, index);
-	if (port->rxbufstat[idx] == EC_BUF_ALLOC && datagram[offsetof(ec_comt, command)] == EC_CMD_LRW &&
-	    (sys_get_le16(datagram + offsetof(ec_comt, dlength)) & EC_DATAGRAMFOLLOWS) == 0U) {
+	const bool new_pdo = port->rxbufstat[idx] == EC_BUF_ALLOC &&
+		datagram[offsetof(ec_comt, command)] == EC_CMD_LRW &&
+		(sys_get_le16(datagram + offsetof(ec_comt, dlength)) & EC_DATAGRAMFOLLOWS) == 0U;
+	uint8_t wire_index = datagram[index_offset];
+	if (new_pdo) {
 		/* The lab's single-datagram PDOs rotate through the unused wire indexes. */
-		const uint8_t wire_index = port->next_pdo_wire_index;
+		wire_index = port->next_pdo_wire_index;
 		const uint64_t last_tx = port->pdo_last_tx_cycles[wire_index - EC_MAXBUF];
 		const uint64_t now = k_cycle_get_64();
 		if (last_tx != UINT64_MAX &&
@@ -176,21 +179,27 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 			++port->pdo_reuse_deferrals;
 			return -1;
 		}
-		datagram[index_offset] = wire_index;
-		port->next_pdo_wire_index = wire_index == UINT8_MAX ? EC_MAXBUF : wire_index + 1U;
 	}
 	memset(frame + length, 0, wire_bytes - length);
 	const struct sockaddr_ll link = packet_address(port->ifindex);
 	struct pdo_nic_timing *timing = OPENRT64_SOEM_TIMING ? port->pdo_timing : NULL;
 	if (timing) {
 		timing->send_start_cycles = k_cycle_get_64();
+		if (timing->slot_cutoff_us > 0 &&
+		    (int64_t)k_cyc_to_us_floor64(timing->send_start_cycles) >= timing->slot_cutoff_us) {
+			timing->send_cutoff = true;
+			return -1;
+		}
 		if (timing->send_attempts++ == 0) {
 			timing->first_send_cycles = timing->send_start_cycles;
 		}
 	}
+	if (new_pdo) {
+		datagram[index_offset] = wire_index;
+		port->next_pdo_wire_index = wire_index == UINT8_MAX ? EC_MAXBUF : wire_index + 1U;
+	}
 	const ssize_t sent = zsock_sendto(port->socket, frame, wire_bytes, ZSOCK_MSG_DONTWAIT,
 					 (const struct sockaddr *)&link, sizeof(link));
-	const uint8_t wire_index = datagram[index_offset];
 	if (timing || wire_index >= EC_MAXBUF) {
 		const uint64_t finished = k_cycle_get_64();
 		if (timing) {
@@ -311,7 +320,13 @@ int ecx_waitinframe(ecx_portt *port, uint8 idx, int timeout)
 	if (port->rxbufstat[idx] != EC_BUF_TX) {
 		return EC_NOFRAME;
 	}
-	return wait_until(port, idx, uptime_us() + timeout, true, timeout <= EC_TIMEOUTRET3);
+	int64_t deadline = uptime_us() + timeout;
+	const struct pdo_nic_timing *timing = OPENRT64_SOEM_TIMING ? port->pdo_timing : NULL;
+	if (timing && timing->slot_cutoff_us > 0) {
+		/* Preparation and transmission spend time from the same slot budget. */
+		deadline = MIN(deadline, timing->slot_cutoff_us);
+	}
+	return wait_until(port, idx, deadline, true, timeout <= EC_TIMEOUTRET3);
 }
 
 int ecx_srconfirm(ecx_portt *port, uint8 idx, int timeout)
