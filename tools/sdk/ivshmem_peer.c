@@ -49,20 +49,19 @@ static void pause_ms(unsigned int duration)
 
 static enum openrt64_channel_result send_request(struct openrt64_channel *channel,
 						 struct openrt64_channel_client *client,
-						 uint8_t opcode, uint32_t sequence)
+						 const struct openrt64_message *message)
 {
-	const struct openrt64_message message = { .opcode = opcode, .sequence = sequence };
 	uint8_t frame[OPENRT64_FRAME_SIZE];
-	openrt64_encode(frame, &message);
+	openrt64_encode(frame, message);
 	return openrt64_channel_send(channel, client, frame);
 }
 
 static void send_when_ready(struct openrt64_channel *channel,
-			    struct openrt64_channel_client *client, uint8_t opcode, uint32_t sequence)
+			    struct openrt64_channel_client *client, const struct openrt64_message *message)
 {
 	const uint64_t deadline = now_ms() + IO_TIMEOUT_MS;
 	enum openrt64_channel_result result;
-	while ((result = send_request(channel, client, opcode, sequence)) != OPENRT64_CHANNEL_OK) {
+	while ((result = send_request(channel, client, message)) != OPENRT64_CHANNEL_OK) {
 		require(result == OPENRT64_CHANNEL_FULL || result == OPENRT64_CHANNEL_RESETTING,
 			"invalid request queue");
 		require(now_ms() < deadline, "request submission timed out");
@@ -70,10 +69,10 @@ static void send_when_ready(struct openrt64_channel *channel,
 	}
 }
 
-static uint32_t query(struct openrt64_channel *channel, struct openrt64_channel_client *client,
-		      uint8_t opcode, uint32_t sequence)
+static uint32_t exchange_request(struct openrt64_channel *channel, struct openrt64_channel_client *client,
+				 struct openrt64_message message, uint8_t reply_opcode)
 {
-	send_when_ready(channel, client, opcode, sequence);
+	send_when_ready(channel, client, &message);
 	const uint64_t deadline = now_ms() + IO_TIMEOUT_MS;
 	uint8_t frame[OPENRT64_FRAME_SIZE];
 	enum openrt64_channel_result result;
@@ -83,18 +82,27 @@ static uint32_t query(struct openrt64_channel *channel, struct openrt64_channel_
 		pause_ms(1);
 	}
 	struct openrt64_message reply;
-	require(openrt64_decode(&reply, frame) == 0 && reply.opcode == (opcode | OPENRT64_RESPONSE) &&
-		reply.sequence == sequence, "stale, malformed or out-of-order reply");
+	require(openrt64_decode(&reply, frame) == 0 && reply.opcode == (reply_opcode | OPENRT64_RESPONSE) &&
+		reply.sequence == message.sequence, "stale, malformed or out-of-order reply");
 	return reply.value;
+}
+
+static uint32_t query(struct openrt64_channel *channel, struct openrt64_channel_client *client,
+		      uint8_t opcode, uint32_t sequence)
+{
+	const struct openrt64_message message = { .opcode = opcode, .sequence = sequence };
+	return exchange_request(channel, client, message, opcode);
 }
 
 static void fill_queues(struct openrt64_channel *channel, struct openrt64_channel_client *client)
 {
 	/* Eight queued replies, one pending reply and eight queued requests. */
 	for (uint32_t sequence = 0; sequence < 2U * OPENRT64_RING_CAPACITY + 1U; ++sequence) {
-		send_when_ready(channel, client, OPENRT64_CLOCK_RATE, sequence);
+		const struct openrt64_message message = { .opcode = OPENRT64_CLOCK_RATE, .sequence = sequence };
+		send_when_ready(channel, client, &message);
 	}
-	require(send_request(channel, client, OPENRT64_CLOCK_RATE, 100U) == OPENRT64_CHANNEL_FULL,
+	const struct openrt64_message extra = { .opcode = OPENRT64_CLOCK_RATE, .sequence = 100U };
+	require(send_request(channel, client, &extra) == OPENRT64_CHANNEL_FULL,
 		"the request ring accepted a frame under backpressure");
 	const uint32_t produced = __atomic_load_n(&channel->replies.produced, __ATOMIC_ACQUIRE);
 	const uint32_t consumed = __atomic_load_n(&channel->replies.consumed, __ATOMIC_RELAXED);
@@ -128,7 +136,8 @@ static void exercise_server_restart(struct openrt64_channel *channel)
 
 	const uint64_t deadline = now_ms() + 60000U;
 	enum openrt64_channel_result result;
-	while ((result = send_request(channel, &client, OPENRT64_CLOCK_RATE, 100U)) !=
+	const struct openrt64_message extra = { .opcode = OPENRT64_CLOCK_RATE, .sequence = 100U };
+	while ((result = send_request(channel, &client, &extra)) !=
 	       OPENRT64_CHANNEL_RECONNECT) {
 		require(result == OPENRT64_CHANNEL_FULL || result == OPENRT64_CHANNEL_RESETTING,
 			"stale session accepted a request or returned an invalid result");
@@ -143,10 +152,52 @@ static void exercise_server_restart(struct openrt64_channel *channel)
 	verify_exchanges(channel, &client, "SERVER RESTART");
 }
 
+static void exercise_telemetry(struct openrt64_channel *channel)
+{
+	struct openrt64_channel_client client;
+	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK,
+		"could not connect for the telemetry check");
+	require(query(channel, &client, OPENRT64_TELEMETRY_PERIOD, 3000U) == OPENRT64_TELEMETRY_DEFAULT_MS,
+		"unexpected telemetry default");
+
+	struct openrt64_message change = {
+		.opcode = OPENRT64_SET_TELEMETRY_PERIOD,
+		.sequence = 3001U,
+		.value = OPENRT64_TELEMETRY_MAX_MS + 1U,
+	};
+	require(exchange_request(channel, &client, change, OPENRT64_SEMANTIC_ERROR) == 1U &&
+		query(channel, &client, OPENRT64_TELEMETRY_PERIOD, 3002U) == OPENRT64_TELEMETRY_DEFAULT_MS,
+		"invalid telemetry period changed the configuration");
+
+	change.sequence = 3003U;
+	change.value = OPENRT64_TELEMETRY_MIN_MS;
+	require(exchange_request(channel, &client, change, change.opcode) == change.value,
+		"valid telemetry period was rejected");
+	/* Replace the client epoch while the same guest and timer stay active. */
+	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK &&
+		query(channel, &client, OPENRT64_TELEMETRY_PERIOD, 3004U) == change.value,
+		"client reconnect lost the telemetry period");
+
+	const uint32_t before = query(channel, &client, OPENRT64_TELEMETRY_COUNT, 3005U);
+	pause_ms(150);
+	const uint32_t after = query(channel, &client, OPENRT64_TELEMETRY_COUNT, 3006U);
+	require(after != before, "telemetry count stalled during peer silence");
+	change.sequence = 3007U;
+	change.value = OPENRT64_TELEMETRY_DEFAULT_MS;
+	require(exchange_request(channel, &client, change, change.opcode) == change.value &&
+		query(channel, &client, OPENRT64_TELEMETRY_PERIOD, 3008U) == change.value,
+		"could not restore the telemetry default");
+	printf("OPENRT64 IVSHMEM TELEMETRY PASS epoch=%u samples=%u\n", client.epoch, after - before);
+}
+
 void exercise_ivshmem_peer(struct openrt64_channel *channel, enum ivshmem_peer_mode mode)
 {
 	if (mode == IVSHMEM_PEER_SERVER_RESTART) {
 		exercise_server_restart(channel);
+		return;
+	}
+	if (mode == IVSHMEM_PEER_TELEMETRY) {
+		exercise_telemetry(channel);
 		return;
 	}
 
@@ -165,11 +216,12 @@ void exercise_ivshmem_peer(struct openrt64_channel *channel, enum ivshmem_peer_m
 #ifndef _WIN32
 int main(int argc, char **argv)
 {
-	require(argc == 3, "expected backing file and init, original, replacement or server-restart mode");
+	require(argc == 3, "expected backing file and init, original, replacement, server-restart or telemetry mode");
 	const bool init = strcmp(argv[2], "init") == 0;
 	const bool original = strcmp(argv[2], "original") == 0;
 	const bool restart = strcmp(argv[2], "server-restart") == 0;
-	require(init || original || restart || strcmp(argv[2], "replacement") == 0, "unknown peer mode");
+	const bool telemetry = strcmp(argv[2], "telemetry") == 0;
+	require(init || original || restart || telemetry || strcmp(argv[2], "replacement") == 0, "unknown peer mode");
 	const int fd = open(argv[1], O_RDWR);
 	require(fd >= 0, "could not open backing file");
 	struct stat info;
@@ -186,6 +238,8 @@ int main(int argc, char **argv)
 			mode = IVSHMEM_PEER_ORIGINAL;
 		} else if (restart) {
 			mode = IVSHMEM_PEER_SERVER_RESTART;
+		} else if (telemetry) {
+			mode = IVSHMEM_PEER_TELEMETRY;
 		}
 		exercise_ivshmem_peer(channel, mode);
 	}

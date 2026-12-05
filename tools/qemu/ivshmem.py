@@ -106,7 +106,7 @@ def run_alpine(command, log, repeat):
                         "TOOLS_READY", 300)
             print("Alpine tools ready. Running the Zephyr boots.", flush=True)
             run_command(f"sh /mnt/input/ivshmem_linux.sh /mnt/input {repeat}", "LAB_READY",
-                        50 + 250 * repeat)
+                        50 + 295 * repeat)
             send("poweroff")
             if vm.wait(timeout=30) != 0:
                 raise RuntimeError(f"Alpine did not shut down cleanly. See {log}.")
@@ -120,8 +120,9 @@ def run_alpine(command, log, repeat):
     markers = ("OPENRT64 IVSHMEM UNAVAILABLE", "OPENRT64 IVSHMEM READY bytes=4096",
                "OPENRT64 IVSHMEM BACKPRESSURE PASS", "OPENRT64 IVSHMEM RESTART PASS",
                "OPENRT64 IVSHMEM SERVER RESTART PASS",
+               "OPENRT64 IVSHMEM TELEMETRY PASS",
                "OPENRT64 IVSHMEM BOOT PASS")
-    for marker, count in zip(markers, (1, 2 * repeat, 2 * repeat, repeat, repeat, repeat), strict=True):
+    for marker, count in zip(markers, (1, 2 * repeat, 2 * repeat, repeat, repeat, repeat, repeat), strict=True):
         matching = [line for line in records if line.startswith(marker)]
         if len(matching) != count:
             raise RuntimeError(f"Unexpected count for {marker}. See {log}.")

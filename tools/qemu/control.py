@@ -8,6 +8,10 @@ import time
 
 
 FRAME = struct.Struct("<4sBBHII")
+TELEMETRY_PERIOD = 0x03
+SET_TELEMETRY_PERIOD = 0x04
+TELEMETRY_COUNT = 0x05
+SEMANTIC_ERROR = 0x7f
 
 
 def request(peer, opcode, sequence, value=0, version=1, reserved=0, split=False):
@@ -35,6 +39,44 @@ def receive_exact(peer, count):
             raise RuntimeError("The QEMU lab link closed during a response.")
         frame.extend(fragment)
     return frame
+
+
+def check_telemetry(peer):
+    sequence = 9
+
+    def exchange(opcode, value=0, *, error=False):
+        nonlocal sequence
+        request(peer, opcode, sequence, value)
+        result = expect_reply(peer, SEMANTIC_ERROR if error else opcode, sequence)
+        sequence += 1
+        return result
+
+    if exchange(TELEMETRY_PERIOD) != 100:
+        raise RuntimeError("Unexpected initial telemetry period.")
+    for invalid in (0, 9, 1001, 0xffffffff):
+        if exchange(SET_TELEMETRY_PERIOD, invalid, error=True) != 1:
+            raise RuntimeError(f"Unexpected error for telemetry period {invalid}.")
+    if exchange(TELEMETRY_PERIOD, 1, error=True) != 1 or exchange(TELEMETRY_PERIOD) != 100:
+        raise RuntimeError("Invalid telemetry requests changed the configuration.")
+
+    releases_before = exchange(2)
+    if exchange(SET_TELEMETRY_PERIOD, 1000) != 1000 or exchange(TELEMETRY_PERIOD) != 1000:
+        raise RuntimeError("The maximum telemetry period did not take effect.")
+    slow = exchange(TELEMETRY_COUNT)
+    time.sleep(0.15)
+    slow_after = exchange(TELEMETRY_COUNT)
+    releases_after = exchange(2)
+    if not 0 < releases_after - releases_before < 1000 or slow_after != slow:
+        raise RuntimeError("The slow telemetry interval did not hold while the release counter advanced.")
+
+    if exchange(SET_TELEMETRY_PERIOD, 10) != 10 or exchange(TELEMETRY_PERIOD) != 10:
+        raise RuntimeError("The minimum telemetry period did not take effect.")
+    fast = exchange(TELEMETRY_COUNT)
+    time.sleep(0.15)
+    increment = (exchange(TELEMETRY_COUNT) - fast) & 0xffffffff
+    if increment == 0 or exchange(SET_TELEMETRY_PERIOD, 100) != 100 or exchange(TELEMETRY_PERIOD) != 100:
+        raise RuntimeError("Fast telemetry did not advance or the default could not be restored.")
+    return increment
 
 
 def run_control(cmd, log):
@@ -80,10 +122,12 @@ def run_control(cmd, log):
                     final = expect_reply(peer, 2, 8)
                     if final < after:
                         raise RuntimeError("The guest release counter went backward.")
+                    telemetry_increment = check_telemetry(peer)
             finally:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
 
     print(f"Control PASS tick_rate={rate} releases_before={before} releases_after={after} "
-          f"releases_final={final} malformed_and_unknown_cases=4. See {log}", flush=True)
+          f"releases_final={final} malformed_and_unknown_cases=4 "
+          f"telemetry_slow_increment=0 telemetry_fast_increment={telemetry_increment}. See {log}", flush=True)

@@ -41,6 +41,22 @@ The C SDK ring uses a 256-byte, 64-byte-aligned region for one producer and one 
 
 The ring contract requires coherent memory. The tested Windows QEMU builds (10.0.2 and 11.1.0) advertised neither an IVSHMEM device nor a file-backed shareable memory object. A second experiment mapped the same ordinary workspace file in Windows and through WSL's `/mnt/c`. A byte written through the WSL mapping was visible in Windows after the Linux mapping closed, while a concurrent Windows load during the live Linux mapping still saw zero. That path fails the live-coherence requirement for this ring. Cross-VM sharing needs a proper hypervisor mapping, cacheability review and Windows driver qualification. [Zephyr IVSHMEM](https://docs.zephyrproject.org/latest/services/virtualization/ivshmem.html) · [QEMU IVSHMEM device](https://www.qemu.org/docs/master/system/devices/ivshmem.html)
 
+### Diagnostic telemetry configuration
+
+COM2 and IVSHMEM share the same command handler. The three commands use the existing version 1 frame and sequence echo. The reply opcode is the request opcode with its response bit set. A well-formed request with an invalid value returns opcode `0xff` and value `1`.
+
+| Opcode | Request value | Successful reply value |
+| --- | --- | --- |
+| `0x03` Get telemetry period | Zero | Current period in milliseconds |
+| `0x04` Set telemetry period | Whole milliseconds from 10 through 1000 | Applied period in milliseconds |
+| `0x05` Get telemetry count | Zero | Number of telemetry timer expirations, modulo 2³² |
+
+The diagnostic telemetry timer starts at 100 ms on guest boot. A changed value schedules the next expiry one new period after dispatch and preserves the counter. Repeating the applied value preserves the current schedule. The fixed 1 ms release timer continues independently of these commands. An accepted setting stays with the running guest across client reconnect. A request already dispatched may apply even if its reply is lost during reconnect, so the client can read the current period before retrying.
+
+Run `tools/qemu/run.py --target control` to exercise COM2. The [live IVSHMEM runner](QEMU_LAB.md#live-ivshmem-control-lab) tests the same commands after the existing restart cases. Inside a suitably configured guest, the native diagnostic peer also accepts `ivshmem-peer.exe --device telemetry`.
+
+On 5 December 2026, three COM2 boots passed. They rejected four out-of-range values and a nonzero read argument, accepted both endpoints, and restored the default. During each 150 ms pause the 1000 ms setting produced zero samples while the release count advanced, and the 10 ms setting produced 15 samples. Three live Linux-to-Zephyr IVSHMEM runs verified readback across a client epoch change and reported 15–16 new samples per pause. The native Windows SDK regressions passed and the new device mode reached its missing-driver diagnostic control. The signed-driver path in a live Windows guest still needs qualification. See `logs/telemetry-com2.log`, `logs/telemetry-ivshmem.log` and `logs/telemetry-windows-sdk.log` under the lab directory.
+
 ### Shared-memory channel restart
 
 The SDK channel uses a 640-byte, 64-byte-aligned region with the existing request and reply rings and a separate epoch field for each endpoint. A replacement client requests a new epoch after the previous client stops accessing the mapping. The server discards at most one queued request per poll and acknowledges the epoch when the request ring is empty. An in-flight request can complete before acknowledgment. The server tags each dispatched request with its epoch and checks that epoch before publishing a reply. Once the client sees the acknowledgment, it discards previous replies before submitting new requests. Both operations report backpressure when their respective ring is full.

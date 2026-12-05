@@ -88,6 +88,7 @@ for boot in $(seq 1 "$runs"); do
     fi
     peer_pid=
     cat "$peer_log"
+    timeout 45 "$work/peer" "$backing" telemetry
     stop_guest
     cat "$serial"
     printf '%s\n' "OPENRT64 IVSHMEM BOOT PASS $boot"

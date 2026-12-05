@@ -192,6 +192,7 @@ static enum ivshmem_peer_mode parse_mode(const wchar_t *name)
 		[IVSHMEM_PEER_ORIGINAL] = L"original",
 		[IVSHMEM_PEER_REPLACEMENT] = L"replacement",
 		[IVSHMEM_PEER_SERVER_RESTART] = L"server-restart",
+		[IVSHMEM_PEER_TELEMETRY] = L"telemetry",
 	};
 	for (size_t mode = 1; mode < sizeof(names) / sizeof(names[0]); ++mode) {
 		if (wcscmp(name, names[mode]) == 0) {
@@ -204,8 +205,8 @@ static enum ivshmem_peer_mode parse_mode(const wchar_t *name)
 int wmain(int argc, wchar_t **argv)
 {
 	if (argc != 3) {
-		fprintf(stderr, "Usage: ivshmem-peer.exe --device probe|original|replacement|server-restart\n"
-				"       ivshmem-peer.exe BACKING_FILE init|original|replacement|server-restart\n");
+		fprintf(stderr, "Usage: ivshmem-peer.exe --device probe|original|replacement|server-restart|telemetry\n"
+				"       ivshmem-peer.exe BACKING_FILE init|original|replacement|server-restart|telemetry\n");
 		return EXIT_FAILURE;
 	}
 	const bool device = wcscmp(argv[1], L"--device") == 0;
