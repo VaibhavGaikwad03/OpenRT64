@@ -140,20 +140,31 @@ On 5 December 2026 the native Windows file mapping test verified both endpoints,
 
 #### Windows guest qualification
 
-Run `tools/sdk/test_ring.py` to compile and test `build/sdk/ivshmem-peer.exe`. Prepare a disposable Windows 11 x64 guest on an IVSHMEM-capable hypervisor. Transfer the current executable and the three verified driver files to the guest. The lab's read-only `ivshmem-windows-guest.iso` contains the driver files and the peer from the restart milestone. Use a fresh zeroed 4 KiB backing file and present it as IVSHMEM BAR2 to both guests. Keep the same file and Windows mapping alive across the Zephyr restart.
+Build a read-only transfer ISO from the current Windows peer, the qualification script, and the three extracted B7 driver files. The packager runs the [driver preflight](#windows-ivshmem-driver-preflight) and compares all five files byte for byte after reopening the image. It prints SHA-256 hashes for the files and the ISO and requires a new output path.
 
-From an elevated PowerShell inside the Windows guest, change to the directory containing the transferred files and bind the driver. Record the guest build, Secure Boot and memory integrity status, device binding and probe output. Then run the peer commands in order while Zephyr is active.
+```powershell
+& $py .\tools\sdk\test_ring.py
+& $py -m pip install pycdlib==1.14.0
+$driverDir = Join-Path $lab 'looking-glass-b7-ivshmem'
+$transferIso = Join-Path $lab 'ivshmem-windows-qualification.iso'
+& $py .\tools\sdk\package_ivshmem.py $driverDir $transferIso
+```
+
+Pass `--signtool` with its SDK path when SignTool is outside PATH. Attach the ISO as a CD to a disposable Windows 11 x64 guest on an IVSHMEM-capable hypervisor. Start Zephyr with a fresh zeroed 4 KiB backing file presented as IVSHMEM BAR2 to both guests. Keep both guests on the same backing file and use the Windows peer as the only client.
+
+From an elevated Windows PowerShell in the guest, change to the CD root and bind the driver. Record the Windows build, Secure Boot status, memory integrity status, selected driver and installation result alongside the qualification output.
 
 ```powershell
 pnputil.exe /add-driver .\ivshmem.inf /install
-.\ivshmem-peer.exe --device probe
-.\ivshmem-peer.exe --device original
-.\ivshmem-peer.exe --device replacement
-.\ivshmem-peer.exe --device server-restart
-.\ivshmem-peer.exe --device telemetry
+if ($LASTEXITCODE -ne 0) { throw "IVSHMEM driver installation exited with code $LASTEXITCODE." }
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\qualify_ivshmem.ps1
 ```
 
-Wait for the `BACKPRESSURE PASS` line from `server-restart`, then stop and start the Zephyr VM within 60 seconds using the same file. Expect the original mode to fill both queues, replacement to complete 256 queries in epoch 2, and server restart to complete 256 queries in epoch 4 after detecting the invalidated session. Telemetry should report `TELEMETRY PASS`, `TELEMETRY BACKPRESSURE PASS` and `TELEMETRY COMMANDS PASS`. Run the separate Windows telemetry commands to verify operator readback and setting changes. Check that both guest processes accessed the same backing region and record the Windows mapping protection and observed coherence. Driver binding, effective cache behavior and live exchange with a Windows guest are pending. Microsoft offers a 90-day evaluation with registration. [Windows 11 Enterprise Evaluation](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise)
+After the script prompts for a restart, wait for the next `BACKPRESSURE PASS` line and restart only the Zephyr VM within 60 seconds. Keep the Windows process and its mapping active. The script checks cached mapping protection, both full queues, 256 ordered queries after client replacement and after server restart, and the telemetry progress and backpressure results. It sets the period to 250 ms, checks it in a new process, reads the sample count, then restores and checks 100 ms. It reports `OPENRT64 WINDOWS IVSHMEM QUALIFICATION PASS` only if every command and check passes. Start each new run with a fresh backing file and Zephyr boot.
+
+On 5 December 2026, the packager verified the B7 driver under Windows kernel signing policy and read back all five files from both ISO file trees. It refused an existing image path and rejected a modified INF before writing an image. The Windows SDK and local file mapping tests passed. The guest script ran through Windows PowerShell with a simulated peer. It displayed the restart marker before the process exited, accepted the expected results, and stopped on a missing result, wrong readback or unknown write outcome. The real peer stopped at the probe on the host because there was no driver interface. See `logs/ivshmem-qualification-{package,protected,tampered,sdk,runner}.log` under the lab directory.
+
+The transfer image `ivshmem-windows-qualification.iso` has SHA-256 `9487aafac54ec2940d486102c2cdaa7c059063240ee4ee376d5f742c90a9577b`. Driver binding, effective cache behavior and live exchange remain pending in a disposable Windows guest. Microsoft offers a 90-day evaluation with registration. [Windows 11 Enterprise Evaluation](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise)
 
 ## Emulated Ethernet and upstream SOEM
 
