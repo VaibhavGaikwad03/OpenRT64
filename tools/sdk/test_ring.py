@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -169,6 +170,92 @@ def verify_channel(library):
           f"in-flight reply discarded, {EXCHANGES} ordered new exchanges.", flush=True)
 
 
+@contextmanager
+def run_ivshmem_peer(peer, backing, mode, marker):
+    with subprocess.Popen([peer, backing, mode], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True) as process:
+        try:
+            yield
+            output, _ = process.communicate(timeout=15)
+            if process.returncode != 0 or marker not in output:
+                raise RuntimeError(f"Windows IVSHMEM {mode} failed.\n{output}")
+            print(output, end="", flush=True)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def verify_ivshmem_peer(library, sdk):
+    tools = Path(__file__).resolve().parent
+    peer = BUILD / "ivshmem-peer.exe"
+    subprocess.run(["gcc.exe", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-municode",
+                    "-I", sdk / "include", tools / "ivshmem_peer.c", tools / "ivshmem_windows.c",
+                    sdk / "src" / "wire.c", sdk / "src" / "ring.c", sdk / "src" / "channel.c",
+                    "-lcfgmgr32", "-o", peer], check=True)
+
+    with tempfile.TemporaryDirectory(dir=BUILD) as scratch:
+        # Use a Unicode path to exercise the Windows entry point and file APIs.
+        backing = Path(scratch) / "partagé.bin"
+        backing.write_bytes(bytes(CHANNEL_BYTES - 1))
+        denied = subprocess.run([peer, backing, "init"], capture_output=True, text=True, timeout=10)
+        if denied.returncode != 1 or "backing file too small" not in denied.stderr:
+            raise RuntimeError("The Windows peer did not reject an undersized backing file.")
+        backing.write_bytes(bytes(4096))
+        subprocess.run([peer, backing, "init"], check=True, timeout=10)
+        with backing.open("r+b") as file, mmap.mmap(file.fileno(), 0) as view:
+            exchange_ivshmem_peer(library, peer, backing,
+                                  ctypes.addressof(ctypes.c_char.from_buffer(view)))
+
+    print("Windows IVSHMEM peer file-mapping tests PASS.", flush=True)
+
+
+def exchange_ivshmem_peer(library, peer, backing, channel):
+    epoch = ctypes.c_uint32()
+    frame = ctypes.create_string_buffer(FRAME.size)
+    poll = library.openrt64_channel_poll
+    reply = library.openrt64_channel_reply
+
+    with run_ivshmem_peer(peer, backing, "original",
+                          "OPENRT64 IVSHMEM BACKPRESSURE PASS requests=8 replies=8 pending=1"):
+        deadline = time.monotonic() + 15
+        for sequence in range(CAPACITY + 1):
+            retry(poll, channel, frame, ctypes.byref(epoch), busy_codes=(EMPTY, RESETTING),
+                  deadline=deadline)
+            if epoch.value != 1 or FRAME.unpack(frame.raw) != (b"OR64", 1, 1, 0, sequence, 0):
+                raise RuntimeError("The native original peer submitted an unexpected request.")
+            if sequence < CAPACITY:
+                response = FRAME.pack(b"OR64", 1, 0x81, 0, sequence, 10000)
+                if reply(channel, epoch.value, response) != OK:
+                    raise RuntimeError("The native peer's reply queue filled prematurely.")
+        pending = FRAME.pack(b"OR64", 1, 0x81, 0, CAPACITY, 10000)
+        if reply(channel, 1, pending) != FULL:
+            raise RuntimeError("Expected one pending response to encounter backpressure.")
+
+    with run_ivshmem_peer(peer, backing, "replacement",
+                          f"OPENRT64 IVSHMEM RESTART PASS epoch=2 ordered={EXCHANGES}"):
+        deadline = time.monotonic() + 15
+        while (result := reply(channel, 1, pending)) != RESETTING:
+            if result != FULL or time.monotonic() > deadline:
+                raise RuntimeError("The native replacement did not invalidate the pending reply.")
+            time.sleep(0.001)
+
+        for _ in range(CAPACITY + 1):
+            if poll(channel, frame, ctypes.byref(epoch)) != RESETTING:
+                raise RuntimeError("The native replacement published before the queue reset.")
+
+        queries = [(1, sequence) for sequence in range(1000, 1000 + EXCHANGES)]
+        queries.extend([(2, 2000), (2, 2001)])
+        for opcode, sequence in queries:
+            retry(poll, channel, frame, ctypes.byref(epoch), busy_codes=(EMPTY,), deadline=deadline)
+            if epoch.value != 2 or FRAME.unpack(frame.raw) != (b"OR64", 1, opcode, 0, sequence, 0):
+                raise RuntimeError("The native replacement submitted a stale or unexpected request.")
+            cycles = (time.monotonic_ns() // 1_000_000) & 0xffffffff
+            response = FRAME.pack(b"OR64", 1, opcode | 0x80, 0, sequence, 10000 if opcode == 1 else cycles)
+            if reply(channel, epoch.value, response) != OK:
+                raise RuntimeError("Could not reply to the native Windows peer.")
+
+
 def verify():
     BUILD.mkdir(exist_ok=True, parents=True)
     sdk = ROOT / "sdk"
@@ -210,6 +297,7 @@ def verify():
 
     print(f"Windows shared ring PASS, {COUNT} ordered frames and full/empty handling.", flush=True)
     verify_channel(library)
+    verify_ivshmem_peer(library, sdk)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,8 @@ def create_input(qemu, images, work):
                     dirs_exist_ok=True)
     for name in ("channel.c", "ring.c", "wire.c"):
         shutil.copyfile(ROOT / "sdk" / "src" / name, stage / name)
-    shutil.copyfile(ROOT / "tools" / "sdk" / "ivshmem_peer.c", stage / "ivshmem_peer.c")
+    for name in ("ivshmem_peer.c", "ivshmem_peer.h"):
+        shutil.copyfile(ROOT / "tools" / "sdk" / name, stage / name)
     script = Path(__file__).with_name("ivshmem_linux.sh")
     (stage / script.name).write_text(script.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
     for image, name in zip(images, ("zephyr-locore.elf", "zephyr-main.elf"), strict=True):

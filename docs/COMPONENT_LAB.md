@@ -84,6 +84,22 @@ The no-device control reported IVSHMEM unavailable. All five boots in the clean-
 
 The observed coherence covers Linux userspace and the Zephyr guest through QEMU BAR2. Binding the signed driver in a Windows 11 guest, verifying cache settings there, and repeating the exchange with the Windows client remain open. This lab uses guest timer counts for progress and leaves real-time latency qualification open.
 
+### Native Windows IVSHMEM peer
+
+The Windows peer builds from the same C lab protocol as the Linux client. In device mode it finds a single present virtio-win IVSHMEM interface, requests the cached mapping, checks the AMD64 response layout and the reported writable range, and releases the mapping. The `probe` mode reports the requested cache mode and Windows page protection without starting a channel session. The signed driver request and the effective cache behavior on both sides still need a live guest test. [Looking Glass B7 driver ABI](https://github.com/gnif/LookingGlass/blob/27fe47cb/vendor/ivshmem/ivshmem.h) · [Windows interface enumeration](https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_interface_listw) · [Windows page information](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)
+
+On 4 December 2026 the native executable passed the file-backed restart fixture on Windows 11 build 26200. A Python test server used the SDK to fill both eight-slot queues and hold one pending reply. A replacement process reopened the same Unicode file path, invalidated the pending reply and completed 256 ordered clock-rate queries. It also confirmed progress in the fixture's simulated release counter. The peer rejected an undersized file, reported the missing IVSHMEM interface through its device probe, and refused initialisation in device mode. The shared C peer also passed three more live Linux-to-Zephyr boots. Results are in `logs/ivshmem-windows-peer.log`, `logs/ivshmem-windows-device-controls.log` and `logs/ivshmem-shared-peer-regression.log` under the lab directory.
+
+Run `tools/sdk/test_ring.py` to compile and test `build/sdk/ivshmem-peer.exe`. The guest test requires a disposable Windows 11 image on an IVSHMEM-capable hypervisor. Use a fresh shared backing region as in the Linux test and expose it to both guests. Bind the [verified IVSHMEM package](#windows-ivshmem-driver-preflight) inside the disposable Windows guest. Run the peer's three device operations there, sequentially, while Zephyr stays active.
+
+```powershell
+.\ivshmem-peer.exe --device probe
+.\ivshmem-peer.exe --device original
+.\ivshmem-peer.exe --device replacement
+```
+
+Record the probe details and expect one backpressure and one epoch 2 restart result with 256 queries. The file-backed fixture provides the local Windows client result. Device binding, cache attributes and coherence with a real Windows guest are pending.
+
 ## Emulated Ethernet and upstream SOEM
 
 ```powershell

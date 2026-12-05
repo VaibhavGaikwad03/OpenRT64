@@ -1,16 +1,22 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
-#include <openrt64/channel.h>
-#include <fcntl.h>
+#endif
+#include "ivshmem_peer.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
-enum { EXCHANGES = 256, TICK_RATE = 10000, IO_TIMEOUT_SECONDS = 15 };
+enum { EXCHANGES = 256, TICK_RATE = 10000, IO_TIMEOUT_MS = 15000 };
 
 static void require(bool passed, const char *message)
 {
@@ -20,16 +26,30 @@ static void require(bool passed, const char *message)
 	}
 }
 
-static uint64_t now_ns(void)
+static uint64_t now_ms(void)
 {
+#ifdef _WIN32
+	return GetTickCount64();
+#else
 	struct timespec stamp;
 	require(clock_gettime(CLOCK_MONOTONIC, &stamp) == 0, "clock_gettime");
-	return (uint64_t)stamp.tv_sec * 1000000000U + (uint64_t)stamp.tv_nsec;
+	return (uint64_t)stamp.tv_sec * 1000U + (uint64_t)stamp.tv_nsec / 1000000U;
+#endif
 }
 
-static enum openrt64_channel_result send(struct openrt64_channel *channel,
-					 struct openrt64_channel_client *client,
-					 uint8_t opcode, uint32_t sequence)
+static void pause_ms(unsigned int duration)
+{
+#ifdef _WIN32
+	Sleep(duration);
+#else
+	const struct timespec pause = { .tv_nsec = duration * 1000000L };
+	nanosleep(&pause, NULL);
+#endif
+}
+
+static enum openrt64_channel_result send_request(struct openrt64_channel *channel,
+						 struct openrt64_channel_client *client,
+						 uint8_t opcode, uint32_t sequence)
 {
 	const struct openrt64_message message = { .opcode = opcode, .sequence = sequence };
 	uint8_t frame[OPENRT64_FRAME_SIZE];
@@ -40,14 +60,13 @@ static enum openrt64_channel_result send(struct openrt64_channel *channel,
 static void send_when_ready(struct openrt64_channel *channel,
 			    struct openrt64_channel_client *client, uint8_t opcode, uint32_t sequence)
 {
-	const uint64_t deadline = now_ns() + IO_TIMEOUT_SECONDS * UINT64_C(1000000000);
-	const struct timespec pause = { .tv_nsec = 1000000 };
+	const uint64_t deadline = now_ms() + IO_TIMEOUT_MS;
 	enum openrt64_channel_result result;
-	while ((result = send(channel, client, opcode, sequence)) != OPENRT64_CHANNEL_OK) {
+	while ((result = send_request(channel, client, opcode, sequence)) != OPENRT64_CHANNEL_OK) {
 		require(result == OPENRT64_CHANNEL_FULL || result == OPENRT64_CHANNEL_RESETTING,
 			"invalid request queue");
-		require(now_ns() < deadline, "request submission timed out");
-		nanosleep(&pause, NULL);
+		require(now_ms() < deadline, "request submission timed out");
+		pause_ms(1);
 	}
 }
 
@@ -55,14 +74,13 @@ static uint32_t query(struct openrt64_channel *channel, struct openrt64_channel_
 		      uint8_t opcode, uint32_t sequence)
 {
 	send_when_ready(channel, client, opcode, sequence);
-	const uint64_t deadline = now_ns() + IO_TIMEOUT_SECONDS * UINT64_C(1000000000);
-	const struct timespec pause = { .tv_nsec = 1000000 };
+	const uint64_t deadline = now_ms() + IO_TIMEOUT_MS;
 	uint8_t frame[OPENRT64_FRAME_SIZE];
 	enum openrt64_channel_result result;
 	while ((result = openrt64_channel_receive(channel, client, frame)) != OPENRT64_CHANNEL_OK) {
 		require(result == OPENRT64_CHANNEL_EMPTY, "invalid reply queue");
-		require(now_ns() < deadline, "response timed out");
-		nanosleep(&pause, NULL);
+		require(now_ms() < deadline, "response timed out");
+		pause_ms(1);
 	}
 	struct openrt64_message reply;
 	require(openrt64_decode(&reply, frame) == 0 && reply.opcode == (opcode | OPENRT64_RESPONSE) &&
@@ -70,6 +88,38 @@ static uint32_t query(struct openrt64_channel *channel, struct openrt64_channel_
 	return reply.value;
 }
 
+void exercise_ivshmem_peer(struct openrt64_channel *channel, bool original)
+{
+	struct openrt64_channel_client client;
+	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK &&
+		client.epoch == (original ? 1U : 2U), "could not start the expected session");
+	if (original) {
+		/* Eight queued replies, one pending reply and eight queued requests. */
+		for (uint32_t sequence = 0; sequence < 2U * OPENRT64_RING_CAPACITY + 1U; ++sequence) {
+			send_when_ready(channel, &client, OPENRT64_CLOCK_RATE, sequence);
+		}
+		require(send_request(channel, &client, OPENRT64_CLOCK_RATE, 100U) == OPENRT64_CHANNEL_FULL,
+			"the request ring accepted a frame under backpressure");
+		const uint32_t produced = __atomic_load_n(&channel->replies.produced, __ATOMIC_ACQUIRE);
+		const uint32_t consumed = __atomic_load_n(&channel->replies.consumed, __ATOMIC_RELAXED);
+		require(produced - consumed == OPENRT64_RING_CAPACITY, "reply ring was not full");
+		printf("OPENRT64 IVSHMEM BACKPRESSURE PASS requests=%u replies=%u pending=1\n",
+		       OPENRT64_RING_CAPACITY, produced - consumed);
+	} else {
+		for (uint32_t sequence = 1000U; sequence < 1000U + EXCHANGES; ++sequence) {
+			require(query(channel, &client, OPENRT64_CLOCK_RATE, sequence) == TICK_RATE,
+				"unexpected Zephyr tick rate");
+		}
+		const uint32_t before = query(channel, &client, OPENRT64_RELEASE_COUNT, 2000U);
+		pause_ms(150);
+		const uint32_t after = query(channel, &client, OPENRT64_RELEASE_COUNT, 2001U);
+		require(after > before, "Zephyr release counter stalled during peer silence");
+		printf("OPENRT64 IVSHMEM RESTART PASS epoch=%u ordered=%d releases_before=%u releases_after=%u\n",
+		       client.epoch, EXCHANGES, before, after);
+	}
+}
+
+#ifndef _WIN32
 int main(int argc, char **argv)
 {
 	require(argc == 3, "expected backing file and init, original or replacement mode");
@@ -84,39 +134,11 @@ int main(int argc, char **argv)
 		mmap(NULL, OPENRT64_CHANNEL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	require(channel != MAP_FAILED, "could not map backing file");
 	close(fd);
-
 	if (init) {
 		openrt64_channel_init(channel);
-		return EXIT_SUCCESS;
-	}
-
-	struct openrt64_channel_client client;
-	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK &&
-		client.epoch == (original ? 1U : 2U), "could not start the expected session");
-	if (original) {
-		/* Eight queued replies, one pending reply and eight queued requests. */
-		for (uint32_t sequence = 0; sequence < 2U * OPENRT64_RING_CAPACITY + 1U; ++sequence) {
-			send_when_ready(channel, &client, OPENRT64_CLOCK_RATE, sequence);
-		}
-		require(send(channel, &client, OPENRT64_CLOCK_RATE, 100U) == OPENRT64_CHANNEL_FULL,
-			"the request ring accepted a frame under backpressure");
-		const uint32_t produced = __atomic_load_n(&channel->replies.produced, __ATOMIC_ACQUIRE);
-		const uint32_t consumed = __atomic_load_n(&channel->replies.consumed, __ATOMIC_RELAXED);
-		require(produced - consumed == OPENRT64_RING_CAPACITY, "reply ring was not full");
-		printf("OPENRT64 IVSHMEM BACKPRESSURE PASS requests=%u replies=%u pending=1\n",
-		       OPENRT64_RING_CAPACITY, produced - consumed);
 	} else {
-		for (uint32_t sequence = 1000U; sequence < 1000U + EXCHANGES; ++sequence) {
-			require(query(channel, &client, OPENRT64_CLOCK_RATE, sequence) == TICK_RATE,
-				"unexpected Zephyr tick rate");
-		}
-		const uint32_t before = query(channel, &client, OPENRT64_RELEASE_COUNT, 2000U);
-		const struct timespec silence = { .tv_nsec = 150000000 };
-		nanosleep(&silence, NULL);
-		const uint32_t after = query(channel, &client, OPENRT64_RELEASE_COUNT, 2001U);
-		require(after > before, "Zephyr release counter stalled during peer silence");
-		printf("OPENRT64 IVSHMEM RESTART PASS epoch=%u ordered=%d releases_before=%u releases_after=%u\n",
-		       client.epoch, EXCHANGES, before, after);
+		exercise_ivshmem_peer(channel, original);
 	}
 	return EXIT_SUCCESS;
 }
+#endif
