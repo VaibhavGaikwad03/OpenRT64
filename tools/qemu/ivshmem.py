@@ -121,8 +121,10 @@ def run_alpine(command, log, repeat):
                "OPENRT64 IVSHMEM BACKPRESSURE PASS", "OPENRT64 IVSHMEM RESTART PASS",
                "OPENRT64 IVSHMEM SERVER RESTART PASS",
                "OPENRT64 IVSHMEM TELEMETRY PASS",
+               "OPENRT64 IVSHMEM TELEMETRY BACKPRESSURE PASS",
                "OPENRT64 IVSHMEM BOOT PASS")
-    for marker, count in zip(markers, (1, 2 * repeat, 2 * repeat, repeat, repeat, repeat, repeat), strict=True):
+    counts = (1, 2 * repeat, 2 * repeat, repeat, repeat, repeat, repeat, repeat)
+    for marker, count in zip(markers, counts, strict=True):
         matching = [line for line in records if line.startswith(marker)]
         if len(matching) != count:
             raise RuntimeError(f"Unexpected count for {marker}. See {log}.")

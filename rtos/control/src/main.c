@@ -112,12 +112,17 @@ int main(void)
 	uint32_t epoch;
 	bool pending = false;
 	for (;;) {
-		if (!pending && openrt64_channel_poll(channel, frame, &epoch) == OPENRT64_CHANNEL_OK) {
-			pending = prepare_reply(frame);
+		if (!pending) {
+			pending = openrt64_channel_poll(channel, frame, &epoch) == OPENRT64_CHANNEL_OK;
 		}
 		if (pending) {
-			/* Keep one reply when the ring is full. A client restart invalidates its epoch. */
-			pending = openrt64_channel_reply(channel, epoch, frame) == OPENRT64_CHANNEL_FULL;
+			/* Hold the request until a reply can fit. Reconnect drops held work. */
+			const enum openrt64_channel_result result = openrt64_channel_check_reply_space(channel, epoch);
+			if (result == OPENRT64_CHANNEL_OK && prepare_reply(frame)) {
+				/* A concurrent epoch change can still invalidate the acknowledgment. */
+				openrt64_channel_reply(channel, epoch, frame);
+			}
+			pending = result == OPENRT64_CHANNEL_FULL;
 		}
 		k_sleep(K_TICKS(1));
 	}

@@ -51,11 +51,19 @@ COM2 and IVSHMEM share the same command handler. The three commands use the exis
 | `0x04` Set telemetry period | Whole milliseconds from 10 through 1000 | Applied period in milliseconds |
 | `0x05` Get telemetry count | Zero | Number of telemetry timer expirations, modulo 2³² |
 
-The diagnostic telemetry timer starts at 100 ms on guest boot. A changed value schedules the next expiry one new period after dispatch and preserves the counter. Repeating the applied value preserves the current schedule. The fixed 1 ms release timer continues independently of these commands. An accepted setting stays with the running guest across client reconnect. A request already dispatched may apply even if its reply is lost during reconnect, so the client can read the current period before retrying.
+The diagnostic telemetry timer starts at 100 ms on guest boot. A changed value schedules the next expiry one new period after dispatch and preserves the counter. Repeating the applied value preserves the current schedule. The fixed 1 ms release timer continues independently of these commands. An accepted setting stays with the running guest across client reconnect. A request already dispatched may apply even if its reply is lost during reconnect, so the client can read the current period before retrying. [Dispatch under backpressure](#telemetry-dispatch-under-backpressure)
 
 Run `tools/qemu/run.py --target control` to exercise COM2. The [live IVSHMEM runner](QEMU_LAB.md#live-ivshmem-control-lab) tests the same commands after the existing restart cases. Inside a suitably configured guest, the native diagnostic peer also accepts `ivshmem-peer.exe --device telemetry`.
 
 On 5 December 2026, three COM2 boots passed. They rejected four out-of-range values and a nonzero read argument, accepted both endpoints, and restored the default. During each 150 ms pause the 1000 ms setting produced zero samples while the release count advanced, and the 10 ms setting produced 15 samples. Three live Linux-to-Zephyr IVSHMEM runs verified readback across a client epoch change and reported 15–16 new samples per pause. The native Windows SDK regressions passed and the new device mode reached its missing-driver diagnostic control. The signed-driver path in a live Windows guest still needs qualification. See `logs/telemetry-com2.log`, `logs/telemetry-ivshmem.log` and `logs/telemetry-windows-sdk.log` under the lab directory.
+
+#### Telemetry dispatch under backpressure
+
+The Zephyr IVSHMEM server holds at most one unexecuted request outside the eight request slots. It dispatches the held request once the reply ring has space and the epoch is current. If it observes a replacement epoch while the request is held, it drops that request and begins draining the old request ring. The server is the sole reply producer, so the available slot stays open through dispatch. An epoch change between the space check and reply publication can still invalidate a reply after a setting takes effect. A client with a missing reply can read back the current value after reconnecting.
+
+The live test leaves eight replies unread, a telemetry write held by the server, and eight further requests queued. With the original implementation the held 1000 ms write took effect and the replacement client read an unexpected period. The test also drives ordinary flow control by freeing reply slots in the same epoch, then checking the ordered write acknowledgment and the following readback. See `logs/telemetry-backpressure-before-console.log` under the lab directory for the original failure.
+
+On 5 December 2026 all three clean-build Linux-to-Zephyr QEMU iterations preserved the 100 ms default after client replacement discarded the held write. With the same epoch active and reply slots freed, each run applied a 10 ms write, returned the updated period in the following read, and delivered all 17 replies in order. The existing client and server restart cases also passed. The Windows local mapping fixture verified available space, full replies and rejection of an old epoch. The native COM2 control check and one QEMU boot per periodic profile also passed. See `logs/telemetry-backpressure-ivshmem-console.log`, `logs/telemetry-backpressure-sdk.log`, `logs/telemetry-backpressure-com2.log`, `logs/telemetry-backpressure-periodic.log` and `logs/telemetry-backpressure-fast.log` under the lab directory.
 
 ### Shared-memory channel restart
 
@@ -94,7 +102,7 @@ The pinned native Windows QEMU 10.0.2 reports `Device 'ivshmem-plain' not found`
 
 ### Live IVSHMEM mapping with a Linux peer
 
-The Zephyr control guest has an IVSHMEM build that uses the pinned Zephyr PCI driver to map BAR2. It runs the same clock-rate and release-count commands as the COM2 build. Each poll processes at most one request or retains one pending reply when the reply ring is full. The SDK rejects that pending reply if the client epoch changes. The 1 ms diagnostic timer runs independently of the client's progress. [Zephyr IVSHMEM driver interface](https://docs.zephyrproject.org/latest/services/virtualization/ivshmem.html)
+The Zephyr control guest has an IVSHMEM build that uses the pinned Zephyr PCI driver to map BAR2. It runs the same clock-rate, release-count and telemetry commands as the COM2 build. Each poll dispatches at most one request and holds it unexecuted while the reply ring is full. The 1 ms diagnostic timer runs independently of the client's progress. [Dispatch under backpressure](#telemetry-dispatch-under-backpressure) · [Zephyr IVSHMEM driver interface](https://docs.zephyrproject.org/latest/services/virtualization/ivshmem.html)
 
 On 4 December 2026, Windows QEMU 11.1.0 hosted a disposable Alpine 3.24.4 VM. Inside Alpine, Linux QEMU 11.0.5 presented a 4 KiB `ivshmem-plain` BAR to the Zephyr guest. The Linux C client exchanged frames through a shared mapping of the same backing file. Both QEMU instances used TCG.
 
@@ -118,7 +126,7 @@ On 5 December 2026 the Windows executable also passed `server-restart` over a lo
 
 #### Windows guest qualification
 
-Run `tools/sdk/test_ring.py` to compile and test `build/sdk/ivshmem-peer.exe`. Prepare a disposable Windows 11 x64 guest on an IVSHMEM-capable hypervisor. Attach the lab's `ivshmem-windows-guest.iso` as read-only media, or transfer the executable and the three verified driver files to the guest. Use a fresh zeroed 4 KiB backing file and present it as IVSHMEM BAR2 to both guests. Keep the same file and Windows mapping alive across the Zephyr restart.
+Run `tools/sdk/test_ring.py` to compile and test `build/sdk/ivshmem-peer.exe`. Prepare a disposable Windows 11 x64 guest on an IVSHMEM-capable hypervisor. Transfer the current executable and the three verified driver files to the guest. The lab's read-only `ivshmem-windows-guest.iso` contains the driver files and the peer from the restart milestone. Use a fresh zeroed 4 KiB backing file and present it as IVSHMEM BAR2 to both guests. Keep the same file and Windows mapping alive across the Zephyr restart.
 
 From an elevated PowerShell inside the Windows guest, change to the directory containing the transferred files and bind the driver. Record the guest build, Secure Boot and memory integrity status, device binding and probe output. Then run the peer commands in order while Zephyr is active.
 
@@ -128,9 +136,10 @@ pnputil.exe /add-driver .\ivshmem.inf /install
 .\ivshmem-peer.exe --device original
 .\ivshmem-peer.exe --device replacement
 .\ivshmem-peer.exe --device server-restart
+.\ivshmem-peer.exe --device telemetry
 ```
 
-Wait for the `BACKPRESSURE PASS` line from `server-restart`, then stop and start the Zephyr VM within 60 seconds using the same file. Expect the original mode to fill both queues, replacement to complete 256 queries in epoch 2, and server restart to complete 256 queries in epoch 4 after detecting the invalidated session. Check that both guest processes accessed the same backing region and record the Windows mapping protection and observed coherence. Driver binding, effective cache behavior and live exchange with a Windows guest are pending. Microsoft offers a 90-day evaluation with registration. [Windows 11 Enterprise Evaluation](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise)
+Wait for the `BACKPRESSURE PASS` line from `server-restart`, then stop and start the Zephyr VM within 60 seconds using the same file. Expect the original mode to fill both queues, replacement to complete 256 queries in epoch 2, and server restart to complete 256 queries in epoch 4 after detecting the invalidated session. Telemetry should report `TELEMETRY PASS` and `TELEMETRY BACKPRESSURE PASS`. Check that both guest processes accessed the same backing region and record the Windows mapping protection and observed coherence. Driver binding, effective cache behavior and live exchange with a Windows guest are pending. Microsoft offers a 90-day evaluation with registration. [Windows 11 Enterprise Evaluation](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise)
 
 ## Emulated Ethernet and upstream SOEM
 

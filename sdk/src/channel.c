@@ -123,12 +123,32 @@ enum openrt64_channel_result openrt64_channel_poll(struct openrt64_channel *chan
 	return (enum openrt64_channel_result)result;
 }
 
+static bool can_reply(const struct openrt64_channel *channel, uint32_t epoch)
+{
+	return epoch != 0U && __atomic_load_n(&channel->ready_epoch, __ATOMIC_RELAXED) == epoch &&
+	       __atomic_load_n(&channel->requested_epoch, __ATOMIC_ACQUIRE) == epoch;
+}
+
+enum openrt64_channel_result openrt64_channel_check_reply_space(const struct openrt64_channel *channel,
+							       uint32_t epoch)
+{
+	const uint32_t produced = __atomic_load_n(&channel->replies.produced, __ATOMIC_RELAXED);
+	const uint32_t consumed = __atomic_load_n(&channel->replies.consumed, __ATOMIC_ACQUIRE);
+	const uint32_t used = produced - consumed;
+	if (!can_reply(channel, epoch)) {
+		return OPENRT64_CHANNEL_RESETTING;
+	}
+	if (used > OPENRT64_RING_CAPACITY) {
+		return OPENRT64_CHANNEL_INVALID;
+	}
+	return used == OPENRT64_RING_CAPACITY ? OPENRT64_CHANNEL_FULL : OPENRT64_CHANNEL_OK;
+}
+
 enum openrt64_channel_result openrt64_channel_reply(struct openrt64_channel *channel,
 						  uint32_t epoch,
 						  const uint8_t frame[OPENRT64_FRAME_SIZE])
 {
-	if (epoch == 0U || __atomic_load_n(&channel->requested_epoch, __ATOMIC_ACQUIRE) != epoch ||
-	    __atomic_load_n(&channel->ready_epoch, __ATOMIC_RELAXED) != epoch) {
+	if (!can_reply(channel, epoch)) {
 		return OPENRT64_CHANNEL_RESETTING;
 	}
 	return (enum openrt64_channel_result)openrt64_ring_push(&channel->replies, frame);

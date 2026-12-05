@@ -47,6 +47,7 @@ def load_sdk():
     library.openrt64_channel_poll.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
     ]
+    library.openrt64_channel_check_reply_space.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     library.openrt64_channel_reply.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
     return library
 
@@ -274,7 +275,8 @@ def fill_ivshmem_queues(library, channel, expected_epoch, deadline):
             raise RuntimeError("The native peer submitted an unexpected request while filling the queues.")
         response = FRAME.pack(b"OR64", 1, 0x81, 0, sequence, 10000)
         expected = FULL if sequence == CAPACITY else OK
-        if reply(channel, epoch.value, response) != expected:
+        if (library.openrt64_channel_check_reply_space(channel, epoch.value) != expected
+                or reply(channel, epoch.value, response) != expected):
             raise RuntimeError("The native peer's reply queue did not produce the expected backpressure.")
     return response
 
@@ -311,6 +313,8 @@ def exchange_ivshmem_peer(library, peer, backing, channel):
             if result != FULL or time.monotonic() > deadline:
                 raise RuntimeError("The native replacement did not invalidate the pending reply.")
             time.sleep(0.001)
+        if library.openrt64_channel_check_reply_space(channel, 1) != RESETTING:
+            raise RuntimeError("The reply-space check accepted the previous epoch.")
 
         for _ in range(CAPACITY + 1):
             if poll(channel, frame, ctypes.byref(epoch)) != RESETTING:

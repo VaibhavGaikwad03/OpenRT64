@@ -78,6 +78,13 @@ enum openrt64_channel_result openrt64_channel_receive(struct openrt64_channel *c
  */
 enum openrt64_channel_result openrt64_channel_poll(struct openrt64_channel *channel,
 						 uint8_t frame[OPENRT64_FRAME_SIZE], uint32_t *epoch);
+
+/* In the same server context, check whether an in-flight request can publish
+ * a reply. The client can only free reply slots, but it may still change the
+ * epoch before publication. This check leaves both rings untouched.
+ */
+enum openrt64_channel_result openrt64_channel_check_reply_space(const struct openrt64_channel *channel,
+							       uint32_t epoch);
 enum openrt64_channel_result openrt64_channel_reply(struct openrt64_channel *channel,
 						  uint32_t epoch,
 						  const uint8_t frame[OPENRT64_FRAME_SIZE]);

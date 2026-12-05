@@ -31,7 +31,7 @@ $windowsQemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
 & (Join-Path $lab 'venv\Scripts\python.exe') .\tools\qemu\ivshmem.py $media --windows-qemu $windowsQemu --clean --repeat 5
 ```
 
-The launcher stages the SDK, peer and guest images on a read-only disk image. Alpine uses its RAM filesystem for the test backing files. Each iteration tests a client replacement while Zephyr stays up and then restarts Zephyr while the client and backing file stay live. The combined console log is `ivshmem-live/alpine-ivshmem.log` under the selected lab directory.
+The launcher stages the SDK, peer and guest images on a read-only disk image. Alpine uses its RAM filesystem for the test backing files. Each iteration tests a client replacement while Zephyr stays up and then restarts Zephyr while the client and backing file stay live. It also checks telemetry configuration, cancellation of a held telemetry write on client replacement, and ordered replies when the client resumes draining a full queue. The combined console log is `ivshmem-live/alpine-ivshmem.log` under the selected lab directory.
 
 ## Configuration and test method
 
