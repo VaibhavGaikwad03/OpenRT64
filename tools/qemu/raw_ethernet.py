@@ -20,13 +20,21 @@ PDO_RX_FRAME_BUDGET = 4
 PDO_WIRE_INDEX_FIRST = 16
 PDO_WIRE_INDEX_COUNT = 256 - PDO_WIRE_INDEX_FIRST
 PDO_WARMUP_EXCHANGES = 3
+MIN_ETHERNET_FRAME = 60
+MAX_ETHERNET_FRAME = 1514
 
 
 def receive_frame(peer):
-    length, = struct.unpack("!I", receive_exact(peer, 4))
-    if not 60 <= length <= 1514:
+    if peer.type == socket.SOCK_DGRAM:
+        # Allow one extra byte to detect truncated oversized datagrams.
+        frame = peer.recv(MAX_ETHERNET_FRAME + 1)
+        length = len(frame)
+    else:
+        length, = struct.unpack("!I", receive_exact(peer, 4))
+        frame = None
+    if not MIN_ETHERNET_FRAME <= length <= MAX_ETHERNET_FRAME:
         raise RuntimeError(f"Unexpected Ethernet frame length {length}.")
-    return receive_exact(peer, length)
+    return receive_exact(peer, length) if frame is None else frame
 
 
 def receive_request(peer, index=None):
@@ -45,7 +53,11 @@ def status_reply(request, status, wkc):
 
 
 def send_frame(peer, frame):
-    peer.sendall(struct.pack("!I", len(frame)) + frame)
+    if peer.type == socket.SOCK_DGRAM:
+        if peer.send(frame) != len(frame):
+            raise RuntimeError("Could not send the complete Ethernet datagram.")
+    else:
+        peer.sendall(struct.pack("!I", len(frame)) + frame)
 
 
 def send_paced_frames(peer, frames):
@@ -501,23 +513,36 @@ def expect_empty_scan(peer, previous):
     raise RuntimeError("The no-slave scan never reached its discovery read.")
 
 
-def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None, accelerator="tcg"):
-    with socket.socket() as listener, log.open("wb") as serial:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        listener.settimeout(15)
-        port = listener.getsockname()[1]
-        cmd = [*cmd, "-netdev", f"socket,id=wire,connect=127.0.0.1:{port}",
-               "-device", "e1000,netdev=wire"]
+def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None, accelerator="tcg", transport="tcp"):
+    udp = transport == "udp"
+    with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as endpoint, log.open("wb") as serial:
+        endpoint.bind(("127.0.0.1", 0))
+        endpoint.settimeout(15)
+        port = endpoint.getsockname()[1]
+        if udp:
+            backend = ("dgram,id=wire,local.type=inet,local.host=127.0.0.1,local.port=0,"
+                       f"remote.type=inet,remote.host=127.0.0.1,remote.port={port}")
+        else:
+            endpoint.listen(1)
+            backend = f"socket,id=wire,connect=127.0.0.1:{port}"
+        cmd = [*cmd, "-netdev", backend, "-device", "e1000,netdev=wire"]
         if thread_log is not None:
             cmd.extend(("-name", "debug-threads=on"))
         with subprocess.Popen(cmd, stdout=serial, stderr=subprocess.STDOUT) as process:
             sampler = None
             try:
-                peer, _ = listener.accept()
+                if udp:
+                    # QEMU binds its own ephemeral port. Keep its first frame queued
+                    # and restrict the fixture to that sender for the rest of the boot.
+                    _, address = endpoint.recvfrom(MAX_ETHERNET_FRAME + 1, socket.MSG_PEEK)
+                    endpoint.connect(address)
+                    peer = endpoint
+                else:
+                    peer, _ = endpoint.accept()
                 with peer:
                     peer.settimeout(5)
-                    peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    if not udp:
+                        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     if thread_log is not None:
                         sampler = subprocess.Popen([
                             Path(sys.base_prefix) / "python.exe",

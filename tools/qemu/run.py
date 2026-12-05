@@ -190,6 +190,8 @@ def main():
                         help="accelerator for the SOEM guests (default: tcg)")
     parser.add_argument("--soem-qemu", type=Path, metavar="EXE",
                         help="Windows QEMU executable for the SOEM guests")
+    parser.add_argument("--soem-transport", choices=("tcp", "udp"),
+                        help="host loopback transport for the SOEM fixture (default: tcp)")
     max_workers = os.cpu_count() or 1
     parser.add_argument("--soem-load-workers", type=int, default=0, metavar="N",
                         help=f"CPU load workers per SOEM timing boot (0 to {max_workers})")
@@ -205,6 +207,8 @@ def main():
     custom_qemu = args.soem_qemu is not None
     if (custom_qemu or args.soem_accel != "tcg") and args.target not in ("soem", "soem-timing"):
         parser.error("--soem-accel and --soem-qemu apply to --target soem or soem-timing")
+    if args.soem_transport is not None and args.target not in ("soem", "soem-timing"):
+        parser.error("--soem-transport applies to --target soem or soem-timing")
     soem_qemu = args.soem_qemu.resolve() if custom_qemu else QEMU_BINARY
     if custom_qemu and not soem_qemu.is_file():
         parser.error(f"QEMU executable unavailable: {soem_qemu}")
@@ -269,6 +273,8 @@ def main():
             log_name += f"-{args.soem_accel}"
         elif args.soem_accel == "whpx":
             log_name += "-whpx-sdk"
+        if args.soem_transport is not None:
+            log_name += f"-{args.soem_transport}"
         if args.soem_host_trace:
             log_name += "-host"
         if timing:
@@ -293,7 +299,7 @@ def main():
                         command, log, QEMU_PASS_STATUS,
                         partial(exchange_soem, timing=timing, warmup=args.soem_warmup, fixture_log=fixture_log,
                                 previous_boot_prime=previous_boot_prime), marker, thread_log=thread_log,
-                        accelerator=args.soem_accel)
+                        accelerator=args.soem_accel, transport=args.soem_transport or "tcp")
                     if not timing:
                         previous_boot_prime = startup_prime
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:

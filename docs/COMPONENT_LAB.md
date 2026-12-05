@@ -417,6 +417,33 @@ In the 100 µs WHPX runs, the first send call itself took 84.5–96.2 µs after 
 
 The comparison is in `logs/soem-accel-{tcg,whpx}-{100,1000}.log` and `logs/soem-accel-audit.log`. Functional and supplementary results are in `logs/soem-accel-whpx-functional.log`, `logs/soem-accel-whpx-sdk10-separate.log`, `logs/soem-accel-raw-default.log` and the `soem-timing-{tcg,whpx}-host-01` traces. Direct guest acceleration is verified on this workstation. Nested virtualization, physical isolation and physical timing remain open.
 
+#### TCP and UDP loopback comparison
+
+The fixture can use TCP with a four-byte length prefix or QEMU's UDP datagram backend with one Ethernet frame per datagram. Both links use IPv4 loopback and the same emulated e1000, guest image, synthetic slave, fault sequence and deadline checks. The UDP fixture learns QEMU's ephemeral port from the first frame and connects its socket to that peer for the remaining frames. The guest transmits raw EtherCAT frames in both modes. [QEMU network backend options](https://www.qemu.org/docs/master/system/qemu-manpage.html)
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+foreach ($transport in 'tcp', 'udp') {
+    & $py .\tools\qemu\run.py --target soem-timing --soem-qemu $qemu --soem-accel whpx --soem-transport $transport --soem-period-us 100 --repeat 5
+    & $py .\tools\qemu\run.py --target soem-timing --soem-qemu $qemu --soem-accel whpx --soem-transport $transport --repeat 3
+}
+```
+
+On 5 December 2026, 16 of 16 WHPX boots captured both phases. The comparison used QEMU 11.1.0, one vCPU, busy-wait release, no warm-up and no added CPU load. The paired runs alternated which link booted first. The trace audit checked 2,048 scheduled slots and the fixture verified zero-output recovery in both phases on every boot.
+
+| Period | Loopback transport | Fresh nominal samples | Boots meeting both nominal timing goals | Median first nominal `sendto` call |
+| ---: | --- | ---: | ---: | ---: |
+| 100 µs | TCP | 0/320 | 0/5 | 120.9 µs |
+| 100 µs | UDP | 0/320 | 0/5 | 96.8 µs |
+| 1 ms | TCP | 191/192 | 1/3 | 105.2 µs |
+| 1 ms | UDP | 192/192 | 3/3 | 82.1 µs |
+
+At 100 µs, the guest admitted the first nominal request before the cutoff on all ten boots. The send call returned 107.2–214.9 µs after release over TCP and 95.0–168.6 µs over UDP, beyond the 80 µs cutoff on every boot. Changing the loopback transport left the 100 µs result unchanged. At 1 ms, the median interval from send return to a matching reply was 299.4 µs over TCP and 323.8 µs over UDP, calculated over observed nominal replies. The sample sizes and stages describe this emulated link. Qualification of physical cycle timing remains open.
+
+Three WHPX UDP functional boots passed, including rejection of the previous boot's cached sample on both restarts. The SDK's QEMU 10.0.2 passed one TCG UDP functional boot. The default TCP raw Ethernet check and UDP frame-boundary and source-filtering checks passed. The separate 1 ms host-traced runs produced usable clock bounds for both transports. TCP returned all 64 nominal samples and reached 25.8 µs maximum release error. UDP returned 63 of 64 nominal samples with 9.6 µs maximum release error. Both missed the combined goal with host tracing enabled.
+
+The paired runs, serial logs and audits are under `logs/soem-loopback-comparison` in the lab directory. The host-traced guest logs and their sidecars are named `soem-timing-whpx-{tcp,udp}-host-01.*` in the parent `logs` directory.
+
 #### Timing stages under Windows CPU load
 
 ```powershell
