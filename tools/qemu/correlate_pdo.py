@@ -12,6 +12,7 @@ from ethercat_slave import ALSTAT, FPRD
 
 # The pinned QEMU HPET ticks every 10 ns.
 HPET_TICK_NS = 10
+NS_PER_SECOND = 1_000_000_000
 
 
 def phase_rows(lines, prefix, phase):
@@ -67,35 +68,122 @@ def read_sidecar(log, extension, default):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
 
-def describe_tx_stages(lines, phase, slots):
-    rows = phase_rows(lines, "TX", phase)
-    clock = phase_rows(lines, "TX_CLOCK", phase)
-    if not rows and not clock:
-        return
-    if (len(clock) != 1 or int(clock[0]["read_pair_min_ns"]) <= 0 or len(slots) != 64 or
-            [int(row["slot"]) for row in rows] != list(slots)):
-        raise ValueError(f"Incomplete or unordered {phase} e1000 transmit trace.")
+def tsc_frequency_bounds(rows, slots):
+    if len(rows) != 3:
+        raise ValueError("Expected three TSC-to-HPET anchors.")
+    anchors = [tuple(int(row[key]) for key in ("before", "hpet", "after")) for row in rows]
+    begin_hpet, end_hpet = anchors[1][1], anchors[2][1]
+    first_release = int(slots[0]["release_cycles"])
+    last_slot = slots[len(slots) - 1]
+    last_observed = int(last_slot["release_cycles"]) + max(
+        0, int(last_slot["start_error_ns"]), int(last_slot["response_ns"])) // HPET_TICK_NS
+    if begin_hpet > first_release or end_hpet < last_observed:
+        raise ValueError("TSC calibration does not cover the release grid.")
+    if any(not 0 <= before <= after or hpet < 0 for before, hpet, after in anchors):
+        raise ValueError("Invalid TSC-to-HPET anchor.")
 
-    names = ("pre_driver", "driver_prepare", "tdt_write", "status_wait", "send_return")
-    completed = {}
-    sends = 0
-    for slot, row in zip(slots, rows):
-        send_ns = int(slots[slot]["send_ns"])
-        sends += send_ns >= 0
-        marks = [int(row[key]) for key in ("driver_ns", "tdt_ns", "tdt_return_ns", "desc_status_ns")]
-        seen = [mark for mark in marks if mark >= 0]
-        if (marks != seen + [-1] * (len(marks) - len(seen)) or
-                seen != sorted(seen) or any(mark > send_ns for mark in seen)):
-            raise ValueError(f"{phase} slot {slot} has invalid e1000 transmit timestamps.")
-        if len(seen) == len(marks):
-            completed[slot] = [end - start for start, end in pairwise([0, *seen, send_ns])]
+    bounds = []
+    for (first_before, first_hpet, first_after), (last_before, last_hpet, last_after) in pairwise(anchors):
+        hpet_ns = (last_hpet - first_hpet) * HPET_TICK_NS
+        if hpet_ns <= HPET_TICK_NS or last_before <= first_after:
+            raise ValueError("TSC or HPET did not advance between anchors.")
+        # Allow for HPET quantization and for the read to fall anywhere in each TSC bracket.
+        lower_hz = (last_before - first_after) * NS_PER_SECOND // (hpet_ns + HPET_TICK_NS)
+        upper_divisor = hpet_ns - HPET_TICK_NS
+        upper_hz = ((last_after - first_before) * NS_PER_SECOND + upper_divisor - 1) // upper_divisor
+        bounds.append((lower_hz, upper_hz))
+    lower = max(lo for lo, _ in bounds)
+    upper = min(hi for _, hi in bounds)
+    if not 0 < lower <= upper or (upper - lower) * 100 > lower:
+        raise ValueError("TSC frequency intervals disagree or exceed 1% uncertainty.")
+    return lower, upper
 
-    print(f"  e1000 complete={len(completed)}/{sends} hpet_read_pair_min_ns={clock[0]['read_pair_min_ns']}")
+
+def checked_tx_marks(marks, boundary, label):
+    seen = [mark for mark in marks if mark >= 0]
+    if (marks != seen + [-1] * (len(marks) - len(seen)) or
+            seen != sorted(seen) or any(mark > boundary for mark in seen)):
+        raise ValueError(f"{label} has invalid transmit timestamps.")
+    return seen
+
+
+def print_tx_durations(names, completed):
     if completed:
         medians = [median(stage) for stage in zip(*completed.values())]
         print("    medians_ns " + " ".join(f"{name}={value:g}" for name, value in zip(names, medians)))
     if 0 in completed:
-        print("    first_slot_ns " + " ".join(f"{name}={value}" for name, value in zip(names, completed[0])))
+        print("    first_slot_ns " + " ".join(f"{name}={value:g}" for name, value in zip(names, completed[0])))
+
+
+def describe_tx_stages(lines, phase, slots, *, require_tsc=False, require_socket=False):
+    rows = phase_rows(lines, "TX", phase)
+    clock = phase_rows(lines, "TX_CLOCK", phase)
+    anchors = phase_rows(lines, "TX_ANCHOR", phase)
+    socket_rows = phase_rows(lines, "TX_SOCKET", phase)
+    if not (rows or clock or anchors or socket_rows or require_tsc or require_socket):
+        return
+    if (len(clock) != 1 or len(slots) != 64 or
+            [int(row["slot"]) for row in rows] != list(slots)):
+        raise ValueError(f"Incomplete or unordered {phase} e1000 transmit trace.")
+
+    tsc = "read_pair_min_ticks" in clock[0]
+    if not tsc and (anchors or require_tsc):
+        raise ValueError(f"Missing {phase} TSC trace.")
+    if tsc:
+        lower, upper = tsc_frequency_bounds(anchors, slots)
+        ns_per_unit = 2 * NS_PER_SECOND / (lower + upper)
+        read_pair = int(clock[0]["read_pair_min_ticks"])
+        suffix = "ticks"
+        calibration = f" tsc_hz={lower}..{upper}"
+    else:
+        ns_per_unit = 1
+        read_pair = int(clock[0]["read_pair_min_ns"])
+        suffix = "ns"
+        calibration = ""
+    if read_pair <= 0:
+        raise ValueError(f"Invalid {phase} transmit clock read interval.")
+
+    socket_trace = clock[0].get("socket_trace", "0")
+    if socket_trace == "1":
+        if not tsc or [int(row["slot"]) for row in socket_rows] != list(slots):
+            raise ValueError(f"Incomplete or unordered {phase} packet-socket trace.")
+    elif socket_trace != "0" or require_socket or socket_rows:
+        raise ValueError(f"Missing or invalid {phase} packet-socket trace.")
+
+    names = ("pre_driver", "driver_prepare", "tdt_write", "status_wait", "send_return")
+    socket_names = ("before_alloc", "packet_alloc", "before_copy", "packet_copy", "to_driver")
+    completed = {}
+    socket_completed = {}
+    sends = 0
+    for slot, row in zip(slots, rows):
+        send_ns = int(slots[slot]["send_ns"])
+        sends += send_ns >= 0
+        call = int(row["call_ticks"]) if tsc else send_ns
+        if tsc and ((send_ns < 0 and call != -1) or
+                    (send_ns >= 0 and (call <= 0 or call * NS_PER_SECOND > (send_ns + HPET_TICK_NS) * upper))):
+            raise ValueError(f"{phase} slot {slot} TSC call interval falls outside the HPET send interval.")
+        marks = [int(row[f"{key}_{suffix}"]) for key in ("driver", "tdt", "tdt_return", "desc_status")]
+        seen = checked_tx_marks(marks, call, f"{phase} e1000 slot {slot}")
+        if len(seen) == len(marks):
+            completed[slot] = [(end - start) * ns_per_unit for start, end in pairwise([0, *seen, call])]
+        if socket_trace == "1":
+            driver = marks[0]
+            socket_marks = [int(socket_rows[slot][f"{key}_ticks"])
+                            for key in ("alloc_start", "alloc_end", "copy_start", "copy_end")]
+            socket_seen = checked_tx_marks(socket_marks, driver if driver >= 0 else call,
+                                           f"{phase} packet-socket slot {slot}")
+            if driver >= 0:
+                if len(socket_seen) != len(socket_marks):
+                    raise ValueError(f"{phase} slot {slot} reached e1000 without all packet-socket checkpoints.")
+                socket_completed[slot] = [(end - start) * ns_per_unit
+                                          for start, end in pairwise([0, *socket_seen, driver])]
+
+    print(f"  e1000 complete={len(completed)}/{sends} {('tsc' if tsc else 'hpet')}_read_pair_min_ns="
+          f"{read_pair * ns_per_unit:g}{calibration}")
+    print_tx_durations(names, completed)
+    if socket_trace == "1":
+        print(f"  packet_socket complete={len(socket_completed)}/{sends}")
+        print_tx_durations(socket_names, socket_completed)
 
 
 def clock_bounds(slots, fixture):

@@ -25,7 +25,11 @@ struct pdo_nic_timing {
 	unsigned int send_attempts;
 	bool send_cutoff;
 #if OPENRT64_SOEM_TX_TRACE
-	int64_t tx_cycles[OPENRT64_TX_POINT_COUNT];
+	int64_t tx_cycles[OPENRT64_SOEM_TX_SOCKET ? OPENRT64_TX_POINT_COUNT : OPENRT64_TX_ALLOC_START];
+#endif
+#if OPENRT64_SOEM_TX_TSC
+	int64_t tsc_send_start;
+	int64_t tsc_send_end;
 #endif
 };
 

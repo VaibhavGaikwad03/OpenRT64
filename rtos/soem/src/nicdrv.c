@@ -20,10 +20,14 @@ BUILD_ASSERT(EC_MAXBUF < UINT8_MAX, "PDO wire indexes require space above the SO
 /* In this lab configuration the Ethernet callback runs inline on the sending thread. */
 static struct pdo_nic_timing *active_tx_trace;
 
-void openrt64_e1000_tx_mark(enum openrt64_tx_point point)
+void openrt64_tx_mark(enum openrt64_tx_point point)
 {
 	if (active_tx_trace) {
+#if OPENRT64_SOEM_TX_TSC
+		active_tx_trace->tx_cycles[point] = openrt64_tx_tsc();
+#else
 		active_tx_trace->tx_cycles[point] = k_cycle_get_64();
+#endif
 	}
 }
 #endif
@@ -214,10 +218,18 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 	active_tx_trace = timing && timing->slot_cutoff_us > 0 ? timing : NULL;
 	if (active_tx_trace) {
 		memset(active_tx_trace->tx_cycles, 0, sizeof(active_tx_trace->tx_cycles));
+#if OPENRT64_SOEM_TX_TSC
+		active_tx_trace->tsc_send_start = openrt64_tx_tsc();
+#endif
 	}
 #endif
 	const ssize_t sent = zsock_sendto(port->socket, frame, wire_bytes, ZSOCK_MSG_DONTWAIT,
 					 (const struct sockaddr *)&link, sizeof(link));
+#if OPENRT64_SOEM_TX_TSC
+	if (active_tx_trace) {
+		active_tx_trace->tsc_send_end = openrt64_tx_tsc();
+	}
+#endif
 	if (timing || wire_index >= EC_MAXBUF) {
 		const uint64_t finished = k_cycle_get_64();
 		if (timing) {

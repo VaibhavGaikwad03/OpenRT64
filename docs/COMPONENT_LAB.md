@@ -476,6 +476,61 @@ At 1 ms, all three uninstrumented WHPX boots captured both phases with 179/192 f
 
 The analyzer checked 2,432 slots across 19 complete boots, including 22 instrumented phases. Two functional WHPX UDP boots and the default raw Ethernet check passed. The generator and analyzer rejected missing or duplicate driver anchors and malformed transmit traces. The serial captures and audits are under `logs/soem-e1000-transmit` in the lab directory.
 
+#### Lower-overhead TSC transmit probes
+
+The TSC build uses fenced `RDTSC` instructions for the same e1000 checkpoints and for entry to and return from `zsock_sendto`. HPET still measures the outer send interval and governs release, send admission and reply acceptance. Each phase brackets three HPET reads with TSC readings, before and after a 10 ms sleep and after the last scheduled slot. The analyzer requires the frequency intervals over the sleep and the scheduled phase to overlap with an intersection at most 1% wide. It also checks that each TSC call duration can fit within the outer HPET send interval. Reported stage durations use the midpoint of the frequency bounds. The calibration measures the guest's two clocks relative to each other. [Intel instruction reference](https://cdrdv2-public.intel.com/774492/325383-sdm-vol-2abcd.pdf#page=1285)
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+$common = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whpx', '--soem-transport', 'udp', '--soem-tx-trace')
+& $py .\tools\qemu\run.py @common --soem-tx-clock tsc --soem-period-us 100 --repeat 5
+& $py .\tools\qemu\run.py @common --soem-tx-clock hpet --soem-period-us 100 --repeat 5
+& $py .\tools\qemu\run.py @common --soem-tx-clock hpet --repeat 3
+& $py .\tools\qemu\run.py @common --soem-tx-clock tsc --repeat 3
+```
+
+On 5 December 2026, all 16 comparison boots captured both phases with QEMU 11.1.0, WHPX, UDP loopback, one vCPU and no added CPU load. The 100 µs profile delivered zero fresh nominal samples with either probe clock. Across the ten phases per clock at 100 µs, the minimum back-to-back read intervals ranged from 5.9 to 9.6 µs with HPET and from 12 to 17 ns with TSC. The widest TSC frequency interval was 0.21%. The median outer HPET send interval for the first nominal slot was 130.2 µs with HPET probes and 98.7 µs with TSC probes. The TSC median for the inner call was 90.0 µs.
+
+| Interval in the first 100 µs nominal send | Median with TSC probes |
+| --- | ---: |
+| Before e1000 driver entry | 53.0 µs |
+| Driver entry to TDT write checkpoint | 120 ns |
+| Across the TDT write | 35.7 µs |
+| TDT return to observed descriptor status | 34 ns |
+| Descriptor status to `zsock_sendto` return | 817 ns |
+
+Across those five first sends, the descriptor status was observed 31–36 ns after the TDT return checkpoint. Most elapsed send time was spent before entering the driver or across the emulated register access. The trace does not identify the share of pre-driver time spent on allocation and copying, or identify which QEMU operation occupied the register access interval.
+
+At 1 ms, HPET probes returned 191/192 fresh nominal samples across three boots with one meeting both timing goals. TSC probes returned 130/192 across three boots with none meeting both goals. One TSC boot inhibited outputs for 54 slots after missed replies and expired slots. Three further TSC boots returned 190/192 fresh nominal samples and exceeded the 10 µs jitter limit. One 1 ms TCG boot with TSC probes returned 64/64 fresh samples and met both goals. The capture groups were run sequentially. The 1 ms results show run-to-run variation in this emulated setup.
+
+The audit checked 2,560 slots across 20 boots, including 24 TSC-calibrated phases. The analyzer accepted older HPET traces and rejected missing anchors, disagreeing frequency bounds and impossible call intervals. QEMU TCG with the guest's TSC feature disabled reached the runtime guard and exited before SOEM brought up the packet socket. Two uninstrumented WHPX UDP functional boots passed, including rejection of the previous boot's cached sample. Serial logs and audits are under `logs/soem-tsc-transmit` in the lab directory.
+
+#### Packet socket transmit stages
+
+The `--soem-tx-socket` build adds TSC checkpoints around Zephyr's `context_alloc_pkt` and `context_write_data` calls on the AF_PACKET send path. The allocation measurement includes the packet object and its buffer. The copy measurement covers writing the caller's payload into that buffer. Four offsets sit within the existing call and driver bounds. The analyzer checks their order and reports the time before allocation, during allocation, between allocation and copy, during copy and from the copy return to e1000 entry. The existing uninstrumented and driver-only builds provide controls.
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+$common = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whpx', '--soem-transport', 'udp', '--soem-tx-trace', '--soem-tx-clock', 'tsc')
+& $py .\tools\qemu\run.py @common --soem-period-us 100 --repeat 5
+& $py .\tools\qemu\run.py @common --soem-period-us 100 --repeat 5 --soem-tx-socket
+& $py .\tools\qemu\run.py @common --repeat 3 --soem-tx-socket
+```
+
+On 5 December 2026, all 13 WHPX boots captured both phases on QEMU 11.1.0 with UDP loopback and one vCPU. The two five-boot 100 µs groups each delivered 0/320 fresh nominal samples. Median first-call duration was 165.2 µs with driver-only probes and 116.6 µs with the extra socket probes. The groups ran sequentially and the time across the emulated transmit register write varied between them. These timings characterize the observed sends.
+
+| First 100 µs nominal send before e1000 entry | Median across five socket traces |
+| --- | ---: |
+| Send call entry to allocation | 1.60 µs |
+| Packet and buffer allocation | 53.52 µs |
+| Allocation return to copy | 75 ns |
+| Payload copy | 197 ns |
+| Copy return to driver entry | 529 ns |
+
+Allocation took 41.0–62.6 µs and accounted for 94.5–96.8% of each of those five pre-driver intervals. At 1 ms, the socket build captured all three boots and returned 190/192 fresh nominal samples. One boot met both timing goals. Across the 192 nominal sends at 1 ms, median allocation took 60.04 µs and median copy took 161 ns. The allocation checkpoint includes the elapsed time in Zephyr's allocator and associated timing and scheduling work. The pinned packet socket forwards `K_NO_WAIT` for a nonblocking send, and the context's allocation call uses a separate one-second `PKT_WAIT_TIME`. Pool exhaustion was outside this measurement.
+
+The audit checked 1,664 slots over 13 boots, including 16 phases with socket probes. The analyzer accepted older HPET and TSC traces and rejected missing, reordered and late socket checkpoints. One separate HPET capture, two uninstrumented SOEM functional boots and the standalone raw Ethernet check passed. The functional retry rejected the previous boot's cached sample. Serial captures and audits are under `logs/soem-packet-transmit`.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

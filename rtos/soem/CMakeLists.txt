@@ -54,12 +54,22 @@ option(OPENRT64_SOEM_TIMING "Run scheduled PDO timing measurements" OFF)
 option(OPENRT64_SOEM_SPIN_RELEASE "Use HPET busy wait for scheduled PDO releases" ON)
 option(OPENRT64_SOEM_WARMUP "Qualify zero-output PDOs before each measured phase" OFF)
 option(OPENRT64_SOEM_TX_TRACE "Trace e1000 transmit stages in the QEMU timing guest" OFF)
+option(OPENRT64_SOEM_TX_TSC "Use the x86 timestamp counter for transmit checkpoints" OFF)
+option(OPENRT64_SOEM_TX_SOCKET "Trace packet allocation and copy before e1000 transmit" OFF)
 set(OPENRT64_SOEM_PERIOD_US 1000 CACHE STRING "Scheduled PDO period in microseconds")
+if(OPENRT64_SOEM_TX_TSC AND NOT OPENRT64_SOEM_TX_TRACE)
+  message(FATAL_ERROR "TSC checkpoints require the e1000 transmit trace")
+endif()
+if(OPENRT64_SOEM_TX_SOCKET AND (NOT OPENRT64_SOEM_TX_TSC OR NOT CONFIG_NET_SOCKETS_PACKET))
+  message(FATAL_ERROR "Socket transmit checkpoints require TSC tracing and AF_PACKET")
+endif()
 target_compile_definitions(app PRIVATE
   OPENRT64_SOEM_TIMING=$<BOOL:${OPENRT64_SOEM_TIMING}>
   OPENRT64_SOEM_SPIN_RELEASE=$<BOOL:${OPENRT64_SOEM_SPIN_RELEASE}>
   OPENRT64_SOEM_WARMUP=$<BOOL:${OPENRT64_SOEM_WARMUP}>
   OPENRT64_SOEM_TX_TRACE=$<BOOL:${OPENRT64_SOEM_TX_TRACE}>
+  OPENRT64_SOEM_TX_TSC=$<BOOL:${OPENRT64_SOEM_TX_TSC}>
+  OPENRT64_SOEM_TX_SOCKET=$<BOOL:${OPENRT64_SOEM_TX_SOCKET}>
   OPENRT64_SOEM_PERIOD_US=${OPENRT64_SOEM_PERIOD_US}
 )
 target_compile_options(app PRIVATE -Wall -Wextra -Werror)
@@ -69,7 +79,11 @@ if(OPENRT64_SOEM_TX_TRACE)
      NOT CONFIG_ETH_E1000 OR CONFIG_SMP OR NOT CONFIG_NET_TC_TX_COUNT EQUAL 0)
     message(FATAL_ERROR "e1000 transmit tracing requires the single-CPU QEMU SOEM timing guest with inline TX")
   endif()
-  include(cmake/e1000_tx_trace.cmake)
+  include(cmake/tx_trace.cmake)
+  add_tx_trace_source(drivers__ethernet drivers/ethernet/eth_e1000.c)
+  if(OPENRT64_SOEM_TX_SOCKET)
+    add_tx_trace_source(subsys__net__ip subsys/net/ip/net_context.c)
+  endif()
 endif()
 
 # Compile the upstream core separately so application warning flags stay local.
@@ -82,6 +96,10 @@ add_library(soem_core STATIC
 )
 target_include_directories(soem_core PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/include"
   "${SOEM_SOURCE_DIR}/include" "${SOEM_SOURCE_DIR}/osal")
-target_compile_definitions(soem_core PRIVATE OPENRT64_SOEM_TX_TRACE=$<BOOL:${OPENRT64_SOEM_TX_TRACE}>)
+target_compile_definitions(soem_core PRIVATE
+  OPENRT64_SOEM_TX_TRACE=$<BOOL:${OPENRT64_SOEM_TX_TRACE}>
+  OPENRT64_SOEM_TX_TSC=$<BOOL:${OPENRT64_SOEM_TX_TSC}>
+  OPENRT64_SOEM_TX_SOCKET=$<BOOL:${OPENRT64_SOEM_TX_SOCKET}>
+)
 target_link_libraries(soem_core PRIVATE zephyr_interface)
 target_link_libraries(app PRIVATE soem_core)

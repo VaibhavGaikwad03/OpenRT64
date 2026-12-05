@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from control import run_control
+from correlate_pdo import describe_tx_stages, slots_for
 from raw_ethernet import exchange_raw, exchange_soem, run_ethernet
 
 
@@ -199,6 +200,10 @@ def main():
                         help="record Windows thread counters and loopback timestamps")
     parser.add_argument("--soem-tx-trace", action="store_true",
                         help="record guest e1000 transmit stages in a separate timing build")
+    parser.add_argument("--soem-tx-clock", choices=("hpet", "tsc"),
+                        help="clock for e1000 transmit checkpoints (default: hpet)")
+    parser.add_argument("--soem-tx-socket", action="store_true",
+                        help="break down packet allocation and copy with the TSC transmit probes")
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
@@ -222,6 +227,11 @@ def main():
         parser.error("--soem-host-trace requires --target soem-timing")
     if args.soem_tx_trace and args.target != "soem-timing":
         parser.error("--soem-tx-trace requires --target soem-timing")
+    tx_tsc = args.soem_tx_clock == "tsc"
+    if args.soem_tx_clock is not None and not args.soem_tx_trace:
+        parser.error("--soem-tx-clock requires --soem-tx-trace")
+    if args.soem_tx_socket and not tx_tsc:
+        parser.error("--soem-tx-socket requires --soem-tx-clock tsc")
     if " " in str(LAB):
         parser.error("Set OPENRT64_LAB_DIR to a lab directory without spaces and run setup.ps1 there. "
                      "The pinned Zephyr compiler flags use unquoted paths inside the lab.")
@@ -264,12 +274,16 @@ def main():
         if args.soem_warmup:
             name += "-warmup"
         if args.soem_tx_trace:
-            name += "-tx"
+            name += "-tx-tsc" if tx_tsc else "-tx"
+        if args.soem_tx_socket:
+            name += "-socket"
         build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
                       f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
                       f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
                       f"-DOPENRT64_SOEM_WARMUP={'ON' if args.soem_warmup else 'OFF'}",
                       f"-DOPENRT64_SOEM_TX_TRACE={'ON' if args.soem_tx_trace else 'OFF'}",
+                      f"-DOPENRT64_SOEM_TX_TSC={'ON' if tx_tsc else 'OFF'}",
+                      f"-DOPENRT64_SOEM_TX_SOCKET={'ON' if args.soem_tx_socket else 'OFF'}",
                       f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
         if fast:
             build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")
@@ -309,6 +323,14 @@ def main():
                         accelerator=args.soem_accel, transport=args.soem_transport or "tcp")
                     if not timing:
                         previous_boot_prime = startup_prime
+                if tx_tsc:
+                    lines = log.read_text(encoding="utf-8").splitlines()
+                    try:
+                        for phase in ("nominal", "fault"):
+                            describe_tx_stages(lines, phase, slots_for(lines, phase), require_tsc=True,
+                                               require_socket=args.soem_tx_socket)
+                    except (KeyError, ValueError) as error:
+                        raise RuntimeError(f"Invalid TSC timing trace for {phase}: {error}") from error
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 if not timing:
                     raise

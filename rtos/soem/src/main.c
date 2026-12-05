@@ -605,20 +605,56 @@ static int64_t cycle_error_ns(int64_t cycles)
 }
 
 #if OPENRT64_SOEM_TX_TRACE
-static int64_t min_clock_read_pair_ns(void)
+static uint64_t read_tx_clock(void)
 {
-	int64_t minimum = INT64_MAX;
-	for (unsigned int i = 0; i < 16; ++i) {
-		const int64_t before = k_cycle_get_64();
-		const int64_t after = k_cycle_get_64();
-		minimum = MIN(minimum, after - before);
-	}
-	return cycle_error_ns(minimum);
+#if OPENRT64_SOEM_TX_TSC
+	return openrt64_tx_tsc();
+#else
+	return k_cycle_get_64();
+#endif
 }
 
-static long long tx_offset_ns(const struct pdo_nic_timing *nic, enum openrt64_tx_point point)
+static uint64_t min_tx_clock_read_pair(void)
 {
+	uint64_t minimum = UINT64_MAX;
+	for (unsigned int i = 0; i < 16; ++i) {
+		const uint64_t before = read_tx_clock();
+		const uint64_t after = read_tx_clock();
+		minimum = MIN(minimum, after - before);
+	}
+	return minimum;
+}
+
+static long long tx_offset(const struct pdo_nic_timing *nic, enum openrt64_tx_point point)
+{
+#if OPENRT64_SOEM_TX_TSC
+	return nic->tx_cycles[point] ? nic->tx_cycles[point] - nic->tsc_send_start : -1;
+#else
 	return nic->tx_cycles[point] ? cycle_error_ns(nic->tx_cycles[point] - nic->send_start_cycles) : -1;
+#endif
+}
+#endif
+
+#if OPENRT64_SOEM_TX_TSC
+struct tx_clock_anchor {
+	uint64_t before;
+	uint64_t hpet;
+	uint64_t after;
+};
+
+static struct tx_clock_anchor sample_tx_clock(void)
+{
+	const uint64_t before = openrt64_tx_tsc();
+	const uint64_t hpet = k_cycle_get_64();
+	const uint64_t after = openrt64_tx_tsc();
+	return (struct tx_clock_anchor){ .before = before, .hpet = hpet, .after = after };
+}
+
+static void print_tx_clock_anchor(const char *phase, const struct tx_clock_anchor *anchor)
+{
+	printk("PDO TX_ANCHOR %s before=%llu hpet=%llu after=%llu\n", phase,
+	       (unsigned long long)anchor->before, (unsigned long long)anchor->hpet,
+	       (unsigned long long)anchor->after);
 }
 #endif
 
@@ -682,7 +718,12 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	const int64_t cycles_per_tick = sys_clock_hw_cycles_per_sec() / CONFIG_SYS_CLOCK_TICKS_PER_SEC;
 	const int64_t period_cycles = PDO_PERIOD_TICKS * cycles_per_tick;
 #if OPENRT64_SOEM_TX_TRACE
-	const int64_t clock_read_pair_ns = min_clock_read_pair_ns();
+	const uint64_t clock_read_pair = min_tx_clock_read_pair();
+#endif
+#if OPENRT64_SOEM_TX_TSC
+	const struct tx_clock_anchor idle = sample_tx_clock();
+	k_msleep(10);
+	const struct tx_clock_anchor begin = sample_tx_clock();
 #endif
 	const int64_t epoch = k_uptime_ticks() + 2 * PDO_PERIOD_TICKS;
 
@@ -726,14 +767,23 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 				 inject_faults && i == PDO_OVERRUN_SLOT);
 	}
 
+#if OPENRT64_SOEM_TX_TSC
+	const struct tx_clock_anchor end = sample_tx_clock();
+#endif
 	/* Retain control-plane work outside the measured release grid. */
 	loop->output_inhibited = true;
 	loop->sample.fresh = false;
 	*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
 	const bool recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US, name);
 
-#if OPENRT64_SOEM_TX_TRACE
-	printk("PDO TX_CLOCK %s read_pair_min_ns=%lld\n", name, (long long)clock_read_pair_ns);
+#if OPENRT64_SOEM_TX_TSC
+	printk("PDO TX_CLOCK %s read_pair_min_ticks=%llu socket_trace=%u\n", name,
+	       (unsigned long long)clock_read_pair, OPENRT64_SOEM_TX_SOCKET);
+	print_tx_clock_anchor(name, &idle);
+	print_tx_clock_anchor(name, &begin);
+	print_tx_clock_anchor(name, &end);
+#elif OPENRT64_SOEM_TX_TRACE
+	printk("PDO TX_CLOCK %s read_pair_min_ns=%lld\n", name, (long long)cycle_error_ns(clock_read_pair));
 #endif
 
 	const char *actions[] = { "exchange", "early", "skipped", "inhibited", "no_budget" };
@@ -767,11 +817,23 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 			cycle_error_ns(nic->receive_cycles - nic->send_end_cycles) : -1),
 		       (long long)(nic->receive_cycles ?
 			cycle_error_ns(entry->finish_cycles - nic->receive_cycles) : -1));
-#if OPENRT64_SOEM_TX_TRACE
+#if OPENRT64_SOEM_TX_TSC
+		printk("PDO TX %s slot=%u driver_ticks=%lld tdt_ticks=%lld tdt_return_ticks=%lld "
+		       "desc_status_ticks=%lld call_ticks=%lld\n", name, i,
+		       tx_offset(nic, OPENRT64_TX_DRIVER_ENTRY), tx_offset(nic, OPENRT64_TX_TDT_WRITE),
+		       tx_offset(nic, OPENRT64_TX_TDT_RETURN), tx_offset(nic, OPENRT64_TX_DESC_STATUS),
+		       (long long)(nic->tsc_send_end ? nic->tsc_send_end - nic->tsc_send_start : -1));
+#elif OPENRT64_SOEM_TX_TRACE
 		printk("PDO TX %s slot=%u driver_ns=%lld tdt_ns=%lld tdt_return_ns=%lld desc_status_ns=%lld\n",
-		       name, i, tx_offset_ns(nic, OPENRT64_TX_DRIVER_ENTRY),
-		       tx_offset_ns(nic, OPENRT64_TX_TDT_WRITE), tx_offset_ns(nic, OPENRT64_TX_TDT_RETURN),
-		       tx_offset_ns(nic, OPENRT64_TX_DESC_STATUS));
+		       name, i, tx_offset(nic, OPENRT64_TX_DRIVER_ENTRY),
+		       tx_offset(nic, OPENRT64_TX_TDT_WRITE), tx_offset(nic, OPENRT64_TX_TDT_RETURN),
+		       tx_offset(nic, OPENRT64_TX_DESC_STATUS));
+#endif
+#if OPENRT64_SOEM_TX_SOCKET
+		printk("PDO TX_SOCKET %s slot=%u alloc_start_ticks=%lld alloc_end_ticks=%lld "
+		       "copy_start_ticks=%lld copy_end_ticks=%lld\n", name, i,
+		       tx_offset(nic, OPENRT64_TX_ALLOC_START), tx_offset(nic, OPENRT64_TX_ALLOC_END),
+		       tx_offset(nic, OPENRT64_TX_COPY_START), tx_offset(nic, OPENRT64_TX_COPY_END));
 #endif
 		fresh += entry->fresh;
 		late += expired;
@@ -896,6 +958,13 @@ static bool check_no_slave(void)
 
 static bool test_soem(void)
 {
+#if OPENRT64_SOEM_TX_TSC
+	unsigned int eax, ebx, ecx, edx;
+	if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(edx & BIT(4)) || !(edx & bit_SSE2)) {
+		printk("SOEM TSC trace requires a timestamp counter and SSE2\n");
+		return false;
+	}
+#endif
 	if (!initialize_pdo_session()) {
 		printk("SOEM could not obtain a PDO boot session from RDRAND\n");
 		return false;
