@@ -20,17 +20,19 @@ enum openrt64_channel_result {
 	OPENRT64_CHANNEL_EMPTY = OPENRT64_RING_EMPTY,
 	OPENRT64_CHANNEL_INVALID = OPENRT64_RING_INVALID,
 	OPENRT64_CHANNEL_RESETTING,
+	OPENRT64_CHANNEL_RECONNECT,
 };
 
 /* Coherent little-endian x86-64 mapping for one trusted client and one server.
- * The client owns requested_epoch and the server owns ready_epoch.
+ * The client owns requested_epoch. The server owns ready_epoch and invalidated_epoch.
  * The caller maps OPENRT64_CHANNEL_BYTES at OPENRT64_CHANNEL_ALIGNMENT.
  */
 struct openrt64_channel {
 	uint32_t requested_epoch;
 	uint8_t padding_client[60];
 	uint32_t ready_epoch;
-	uint8_t padding_server[60];
+	uint32_t invalidated_epoch;
+	uint8_t padding_server[56];
 	struct openrt64_ring requests;
 	struct openrt64_ring replies;
 };
@@ -43,6 +45,12 @@ struct openrt64_channel_client {
 /* Initialize before exposing the mapping to either peer. */
 void openrt64_channel_init(struct openrt64_channel *channel);
 
+/* Call once on server startup, with the previous server stopped and its local
+ * work dropped. This invalidates the last acknowledged epoch without clearing
+ * the mapping. A client already waiting for a newer epoch can still connect.
+ */
+void openrt64_channel_start_server(struct openrt64_channel *channel);
+
 /* Start a session after the previous client has stopped accessing the mapping.
  * Exhausting the epoch counter requires a fresh mapping with both peers stopped.
  */
@@ -50,7 +58,10 @@ enum openrt64_channel_result openrt64_channel_connect(struct openrt64_channel *c
 						    struct openrt64_channel_client *client);
 
 /* The first call after the server acknowledges reset discards queued old replies.
- * Until then both operations return RESETTING. Each operation is nonblocking.
+ * Until then both operations return RESETTING. RECONNECT means server startup
+ * invalidated this session. Drop outstanding work and call connect again in the
+ * same client context. A request without a reply may already have executed.
+ * Each operation is nonblocking.
  */
 enum openrt64_channel_result openrt64_channel_send(struct openrt64_channel *channel,
 						 struct openrt64_channel_client *client,
@@ -59,8 +70,9 @@ enum openrt64_channel_result openrt64_channel_receive(struct openrt64_channel *c
 						    struct openrt64_channel_client *client,
 						    uint8_t frame[OPENRT64_FRAME_SIZE]);
 
-/* Poll in the server's single dispatch context. A reset discards at most one
- * old request per poll and is acknowledged once the request ring is empty.
+/* Poll in the server's single dispatch context. After server startup, wait for
+ * a new client epoch before draining. A reset discards at most one old request
+ * per poll and is acknowledged once the request ring is empty.
  * An in-flight request may complete before acknowledgment. Pass its returned
  * epoch to reply so work from an old session cannot publish into a new one.
  */

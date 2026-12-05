@@ -57,6 +57,7 @@ int main(void)
 	}
 
 	struct openrt64_channel *const channel = (struct openrt64_channel *)base;
+	openrt64_channel_start_server(channel);
 	k_timer_start(&release_timer, K_MSEC(1), K_MSEC(1));
 	printk("OPENRT64 IVSHMEM READY bytes=%zu\n", size);
 

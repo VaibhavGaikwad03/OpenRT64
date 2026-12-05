@@ -6,6 +6,8 @@
 _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0),
 	       "Channel epochs require lock-free 32-bit atomics");
 _Static_assert(offsetof(struct openrt64_channel, ready_epoch) == OPENRT64_CHANNEL_ALIGNMENT &&
+	       offsetof(struct openrt64_channel, invalidated_epoch) ==
+	       OPENRT64_CHANNEL_ALIGNMENT + sizeof(uint32_t) &&
 	       offsetof(struct openrt64_channel, requests) == 2 * OPENRT64_CHANNEL_ALIGNMENT &&
 	       offsetof(struct openrt64_channel, replies) ==
 		       2 * OPENRT64_CHANNEL_ALIGNMENT + OPENRT64_RING_BYTES &&
@@ -14,6 +16,16 @@ _Static_assert(offsetof(struct openrt64_channel, ready_epoch) == OPENRT64_CHANNE
 void openrt64_channel_init(struct openrt64_channel *channel)
 {
 	memset(channel, 0, sizeof(*channel));
+}
+
+void openrt64_channel_start_server(struct openrt64_channel *channel)
+{
+	const uint32_t ready = __atomic_load_n(&channel->ready_epoch, __ATOMIC_RELAXED);
+	if (ready != 0U) {
+		/* Save the fence first so a further restart cannot forget it. */
+		__atomic_store_n(&channel->invalidated_epoch, ready, __ATOMIC_RELEASE);
+		__atomic_store_n(&channel->ready_epoch, 0U, __ATOMIC_RELEASE);
+	}
 }
 
 enum openrt64_channel_result openrt64_channel_connect(struct openrt64_channel *channel,
@@ -34,8 +46,13 @@ static enum openrt64_channel_result sync_client(struct openrt64_channel *channel
 					      struct openrt64_channel_client *client)
 {
 	if (client->epoch == 0U ||
-	    __atomic_load_n(&channel->requested_epoch, __ATOMIC_RELAXED) != client->epoch ||
-	    __atomic_load_n(&channel->ready_epoch, __ATOMIC_ACQUIRE) != client->epoch) {
+	    __atomic_load_n(&channel->requested_epoch, __ATOMIC_RELAXED) != client->epoch) {
+		return OPENRT64_CHANNEL_RESETTING;
+	}
+	if (client->epoch <= __atomic_load_n(&channel->invalidated_epoch, __ATOMIC_ACQUIRE)) {
+		return OPENRT64_CHANNEL_RECONNECT;
+	}
+	if (__atomic_load_n(&channel->ready_epoch, __ATOMIC_ACQUIRE) != client->epoch) {
 		return OPENRT64_CHANNEL_RESETTING;
 	}
 	if (client->ready) {
@@ -84,7 +101,7 @@ enum openrt64_channel_result openrt64_channel_poll(struct openrt64_channel *chan
 {
 	const uint32_t requested = __atomic_load_n(&channel->requested_epoch, __ATOMIC_ACQUIRE);
 	const uint32_t ready = __atomic_load_n(&channel->ready_epoch, __ATOMIC_RELAXED);
-	if (requested == 0U) {
+	if (requested <= __atomic_load_n(&channel->invalidated_epoch, __ATOMIC_RELAXED)) {
 		return OPENRT64_CHANNEL_RESETTING;
 	}
 	if (requested != ready) {

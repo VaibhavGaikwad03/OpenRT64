@@ -1,4 +1,4 @@
-"""Verify C SDK frame ordering and client restart using Windows named mappings."""
+"""Verify C SDK frame ordering and restart behavior using Windows shared mappings."""
 # SPDX-License-Identifier: MIT
 
 import argparse
@@ -23,7 +23,7 @@ COUNT = 10000
 FRAME = struct.Struct("<4sBBHII")
 CHANNEL_BYTES = 640
 EXCHANGES = 256
-OK, FULL, EMPTY, _, RESETTING = range(5)
+OK, FULL, EMPTY, _, RESETTING, RECONNECT = range(6)
 
 
 class ChannelClient(ctypes.Structure):
@@ -39,6 +39,8 @@ def load_sdk():
         function.restype = ctypes.c_int
     library.openrt64_channel_init.argtypes = [ctypes.c_void_p]
     library.openrt64_channel_init.restype = None
+    library.openrt64_channel_start_server.argtypes = [ctypes.c_void_p]
+    library.openrt64_channel_start_server.restype = None
     library.openrt64_channel_connect.argtypes = [ctypes.c_void_p, ctypes.POINTER(ChannelClient)]
     for function in (library.openrt64_channel_send, library.openrt64_channel_receive):
         function.argtypes = [ctypes.c_void_p, ctypes.POINTER(ChannelClient), ctypes.c_void_p]
@@ -170,6 +172,54 @@ def verify_channel(library):
           f"in-flight reply discarded, {EXCHANGES} ordered new exchanges.", flush=True)
 
 
+def verify_server_restart(library):
+    client = ChannelClient()
+    out = ctypes.create_string_buffer(FRAME.size)
+    epoch = ctypes.c_uint32()
+    connect = library.openrt64_channel_connect
+    start = library.openrt64_channel_start_server
+    send = library.openrt64_channel_send
+    receive = library.openrt64_channel_receive
+    poll = library.openrt64_channel_poll
+    reply = library.openrt64_channel_reply
+    with mmap.mmap(-1, CHANNEL_BYTES) as view:
+        channel = ctypes.addressof(ctypes.c_char.from_buffer(view))
+        library.openrt64_channel_init(channel)
+        if connect(channel, ctypes.byref(client)) != OK:
+            raise RuntimeError("Could not connect before the first server start.")
+        start(channel)
+        if (poll(channel, out, ctypes.byref(epoch)) != RESETTING
+                or send(channel, ctypes.byref(client), payload(0)) != OK
+                or poll(channel, out, ctypes.byref(epoch)) != OK
+                or epoch.value != 1 or reply(channel, epoch.value, out) != OK):
+            raise RuntimeError("The first server did not acknowledge a waiting client.")
+        for index in range(CAPACITY):
+            if send(channel, ctypes.byref(client), payload(index + 1)) != OK:
+                raise RuntimeError("Could not fill the request ring before restart.")
+
+        start(channel)
+        start(channel)  # A second restart before reconnect must preserve the fence.
+        if (poll(channel, out, ctypes.byref(epoch)) != RESETTING
+                or send(channel, ctypes.byref(client), payload(100)) != RECONNECT
+                or receive(channel, ctypes.byref(client), out) != RECONNECT
+                or reply(channel, 1, payload(0)) != RESETTING):
+            raise RuntimeError("The pre-restart session retained access after server startup.")
+        if connect(channel, ctypes.byref(client)) != OK or client.epoch != 2:
+            raise RuntimeError("Could not request a new session after restart.")
+        start(channel)  # An unacknowledged new epoch can survive another startup.
+        for _ in range(CAPACITY):
+            if (poll(channel, out, ctypes.byref(epoch)) != RESETTING
+                    or send(channel, ctypes.byref(client), payload(100)) != RESETTING):
+                raise RuntimeError("The server acknowledged before draining the old requests.")
+        if (poll(channel, out, ctypes.byref(epoch)) != RESETTING
+                or receive(channel, ctypes.byref(client), out) != EMPTY
+                or send(channel, ctypes.byref(client), payload(100)) != OK
+                or poll(channel, out, ctypes.byref(epoch)) != OK
+                or epoch.value != 2 or out.raw != payload(100)):
+            raise RuntimeError("The new epoch did not reconnect cleanly after repeated restarts.")
+    print("Windows channel server restart PASS, old queues fenced and waiting epoch recovered.", flush=True)
+
+
 @contextmanager
 def run_ivshmem_peer(peer, backing, mode, marker):
     with subprocess.Popen([peer, backing, mode], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -297,6 +347,7 @@ def verify():
 
     print(f"Windows shared ring PASS, {COUNT} ordered frames and full/empty handling.", flush=True)
     verify_channel(library)
+    verify_server_restart(library)
     verify_ivshmem_peer(library, sdk)
 
 

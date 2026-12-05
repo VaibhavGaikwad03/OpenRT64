@@ -88,44 +88,81 @@ static uint32_t query(struct openrt64_channel *channel, struct openrt64_channel_
 	return reply.value;
 }
 
+static void fill_queues(struct openrt64_channel *channel, struct openrt64_channel_client *client)
+{
+	/* Eight queued replies, one pending reply and eight queued requests. */
+	for (uint32_t sequence = 0; sequence < 2U * OPENRT64_RING_CAPACITY + 1U; ++sequence) {
+		send_when_ready(channel, client, OPENRT64_CLOCK_RATE, sequence);
+	}
+	require(send_request(channel, client, OPENRT64_CLOCK_RATE, 100U) == OPENRT64_CHANNEL_FULL,
+		"the request ring accepted a frame under backpressure");
+	const uint32_t produced = __atomic_load_n(&channel->replies.produced, __ATOMIC_ACQUIRE);
+	const uint32_t consumed = __atomic_load_n(&channel->replies.consumed, __ATOMIC_RELAXED);
+	require(produced - consumed == OPENRT64_RING_CAPACITY, "reply ring was not full");
+	printf("OPENRT64 IVSHMEM BACKPRESSURE PASS requests=%u replies=%u pending=1\n",
+	       OPENRT64_RING_CAPACITY, produced - consumed);
+	fflush(stdout);
+}
+
+static void verify_exchanges(struct openrt64_channel *channel, struct openrt64_channel_client *client,
+			     const char *milestone)
+{
+	for (uint32_t sequence = 1000U; sequence < 1000U + EXCHANGES; ++sequence) {
+		require(query(channel, client, OPENRT64_CLOCK_RATE, sequence) == TICK_RATE,
+			"unexpected Zephyr tick rate");
+	}
+	const uint32_t before = query(channel, client, OPENRT64_RELEASE_COUNT, 2000U);
+	pause_ms(150);
+	const uint32_t after = query(channel, client, OPENRT64_RELEASE_COUNT, 2001U);
+	require(after > before, "Zephyr release counter stalled during peer silence");
+	printf("OPENRT64 IVSHMEM %s PASS epoch=%u ordered=%d releases_before=%u releases_after=%u\n",
+	       milestone, client->epoch, EXCHANGES, before, after);
+}
+
 void exercise_ivshmem_peer(struct openrt64_channel *channel, bool original)
 {
 	struct openrt64_channel_client client;
 	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK &&
 		client.epoch == (original ? 1U : 2U), "could not start the expected session");
 	if (original) {
-		/* Eight queued replies, one pending reply and eight queued requests. */
-		for (uint32_t sequence = 0; sequence < 2U * OPENRT64_RING_CAPACITY + 1U; ++sequence) {
-			send_when_ready(channel, &client, OPENRT64_CLOCK_RATE, sequence);
-		}
-		require(send_request(channel, &client, OPENRT64_CLOCK_RATE, 100U) == OPENRT64_CHANNEL_FULL,
-			"the request ring accepted a frame under backpressure");
-		const uint32_t produced = __atomic_load_n(&channel->replies.produced, __ATOMIC_ACQUIRE);
-		const uint32_t consumed = __atomic_load_n(&channel->replies.consumed, __ATOMIC_RELAXED);
-		require(produced - consumed == OPENRT64_RING_CAPACITY, "reply ring was not full");
-		printf("OPENRT64 IVSHMEM BACKPRESSURE PASS requests=%u replies=%u pending=1\n",
-		       OPENRT64_RING_CAPACITY, produced - consumed);
+		fill_queues(channel, &client);
 	} else {
-		for (uint32_t sequence = 1000U; sequence < 1000U + EXCHANGES; ++sequence) {
-			require(query(channel, &client, OPENRT64_CLOCK_RATE, sequence) == TICK_RATE,
-				"unexpected Zephyr tick rate");
-		}
-		const uint32_t before = query(channel, &client, OPENRT64_RELEASE_COUNT, 2000U);
-		pause_ms(150);
-		const uint32_t after = query(channel, &client, OPENRT64_RELEASE_COUNT, 2001U);
-		require(after > before, "Zephyr release counter stalled during peer silence");
-		printf("OPENRT64 IVSHMEM RESTART PASS epoch=%u ordered=%d releases_before=%u releases_after=%u\n",
-		       client.epoch, EXCHANGES, before, after);
+		verify_exchanges(channel, &client, "RESTART");
 	}
 }
 
 #ifndef _WIN32
+static void exercise_server_restart(struct openrt64_channel *channel)
+{
+	struct openrt64_channel_client client;
+	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK &&
+		client.epoch == 3U, "could not start pre-reboot session");
+	fill_queues(channel, &client);
+
+	const uint64_t deadline = now_ms() + 60000U;
+	enum openrt64_channel_result result;
+	while ((result = send_request(channel, &client, OPENRT64_CLOCK_RATE, 100U)) !=
+	       OPENRT64_CHANNEL_RECONNECT) {
+		require(result == OPENRT64_CHANNEL_FULL || result == OPENRT64_CHANNEL_RESETTING,
+			"stale session accepted a request or returned an invalid result");
+		require(now_ms() < deadline, "server reboot did not invalidate the session");
+		pause_ms(1);
+	}
+	uint8_t frame[OPENRT64_FRAME_SIZE];
+	require(openrt64_channel_receive(channel, &client, frame) == OPENRT64_CHANNEL_RECONNECT,
+		"old session could access queued replies after reboot");
+	require(openrt64_channel_connect(channel, &client) == OPENRT64_CHANNEL_OK &&
+		client.epoch == 4U, "could not reconnect after server reboot");
+	verify_exchanges(channel, &client, "SERVER RESTART");
+}
+
 int main(int argc, char **argv)
 {
-	require(argc == 3, "expected backing file and init, original or replacement mode");
+	require(argc == 3, "expected backing file and init, original, replacement or server-restart mode");
 	const bool init = strcmp(argv[2], "init") == 0;
 	const bool original = strcmp(argv[2], "original") == 0;
-	require(init || original || strcmp(argv[2], "replacement") == 0, "unknown peer mode");
+	const bool restart = strcmp(argv[2], "server-restart") == 0;
+	require(init || original || restart || strcmp(argv[2], "replacement") == 0, "unknown peer mode");
 	const int fd = open(argv[1], O_RDWR);
 	require(fd >= 0, "could not open backing file");
 	struct stat info;
@@ -136,6 +173,8 @@ int main(int argc, char **argv)
 	close(fd);
 	if (init) {
 		openrt64_channel_init(channel);
+	} else if (restart) {
+		exercise_server_restart(channel);
 	} else {
 		exercise_ivshmem_peer(channel, original);
 	}
