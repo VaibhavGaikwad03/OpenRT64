@@ -501,7 +501,7 @@ def expect_empty_scan(peer, previous):
     raise RuntimeError("The no-slave scan never reached its discovery read.")
 
 
-def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None):
+def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None, accelerator="tcg"):
     with socket.socket() as listener, log.open("wb") as serial:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -522,7 +522,7 @@ def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None):
                         sampler = subprocess.Popen([
                             Path(sys.base_prefix) / "python.exe",
                             Path(__file__).with_name("host_thread_trace.py"),
-                            str(process.pid), str(threading.get_native_id()), thread_log,
+                            str(process.pid), str(threading.get_native_id()), thread_log, accelerator,
                         ])
                     result = exchange(peer)
                     code = process.wait(timeout=10)

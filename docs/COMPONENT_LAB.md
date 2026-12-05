@@ -392,6 +392,31 @@ In the busy-wait fault runs, all five boots observed the injected WKC 2 and lost
 
 Two earlier capture attempts failed their preflight because the fixture answered the first AL-status read only once and ignored retransmissions. The fixture now replies to a repeated readiness request. The failed attempts are recorded in `soem-timing-spin-readiness-failure.log` and `soem-timing-sleep-readiness-failure.log`. The initial five-boot results are in `soem-timing-spin-validation.log`, `soem-timing-sleep-validation.log`, `soem-timing-functional-regression.log` and `raw-ethernet-timing-regression.log` under the lab's `logs` directory. The busy-wait probe keeps one vCPU active during its measured windows. These results describe emulator and host behavior. Qualification of physical release jitter and EtherCAT bus latency remains open.
 
+#### Windows Hypervisor Platform comparison
+
+Run the same SOEM firmware and fixture with both accelerators by supplying the same Windows QEMU executable. The runner keeps separate `-tcg` and `-whpx` logs for these runs. Omitting `--soem-qemu` uses the SDK build and gives WHPX runs a `-whpx-sdk` suffix. WHPX uses QEMU's userspace interrupt controller and requires Windows Hypervisor Platform to be available on the host. The launcher selects WHPX directly and stops if QEMU cannot start it. The optional host sampler recognizes the WHPX vCPU thread as well as the single TCG thread. The QEMU comparison boots Zephyr directly as a conventional guest.
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+foreach ($accel in 'tcg', 'whpx') {
+    & $py .\tools\qemu\run.py --target soem-timing --soem-qemu $qemu --soem-accel $accel --repeat 3
+    & $py .\tools\qemu\run.py --target soem-timing --soem-qemu $qemu --soem-accel $accel --soem-period-us 100 --repeat 5
+}
+```
+
+On 5 December 2026, the QEMU 11.1.0 comparison used one vCPU, the same requested CPU features and no warm-up on either accelerator. All 16 boots captured both phases.
+
+| Period | Accelerator | Fresh nominal samples | Boots meeting both timing goals | First nominal slot transmitted | Median first-slot preparation |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100 µs | TCG | 0/320 | 0/5 | 0/5 | 126.0 µs |
+| 100 µs | WHPX | 0/320 | 0/5 | 5/5 | 13.9 µs |
+| 1 ms | TCG | 191/192 | 2/3 | 3/3 | 109.9 µs |
+| 1 ms | WHPX | 190/192 | 2/3 | 3/3 | 14.2 µs |
+
+In the 100 µs WHPX runs, the first send call itself took 84.5–96.2 µs after preparation. It returned after the 80 µs slot cutoff on all five boots. The trace audit checked 2,048 slots. Three functional WHPX boots passed, including rejection of the previous boot's sample on both restarts. The SDK's QEMU 10.0.2 passed a separate 1 ms WHPX smoke run, and the default raw Ethernet regression passed. Separate host-traced 1 ms runs identified `CPU 0/WHPX` and `ALL CPUs/TCG` and produced usable guest-to-host clock bounds on both runs.
+
+The comparison is in `logs/soem-accel-{tcg,whpx}-{100,1000}.log` and `logs/soem-accel-audit.log`. Functional and supplementary results are in `logs/soem-accel-whpx-functional.log`, `logs/soem-accel-whpx-sdk10-separate.log`, `logs/soem-accel-raw-default.log` and the `soem-timing-{tcg,whpx}-host-01` traces. Direct guest acceleration is verified on this workstation. Nested virtualization, physical isolation and physical timing remain open.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

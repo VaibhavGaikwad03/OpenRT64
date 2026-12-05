@@ -52,7 +52,7 @@ THREAD_PRIORITY_ABOVE_NORMAL = 1
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 
-def find_vcpu(pid):
+def find_vcpu(pid, expected_name):
     snapshot = snapshot_threads(TH32CS_SNAPTHREAD, 0)
     if snapshot == INVALID_HANDLE_VALUE:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -66,7 +66,7 @@ def find_vcpu(pid):
                     description = wintypes.LPWSTR()
                     try:
                         if (describe_thread(handle, ctypes.byref(description)) >= 0 and
-                                description.value == "ALL CPUs/TCG"):
+                                description.value == expected_name):
                             return entry.tid
                     finally:
                         if description:
@@ -79,7 +79,8 @@ def find_vcpu(pid):
     return None
 
 
-def capture(pid, fixture_tid, path):
+def capture(pid, fixture_tid, path, accelerator="tcg"):
+    vcpu_name = {"tcg": "ALL CPUs/TCG", "whpx": "CPU 0/WHPX"}[accelerator]
     # Keep the short periodic sample runnable under the lab workload.
     if not set_priority(current_thread(), THREAD_PRIORITY_ABOVE_NORMAL):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -90,12 +91,12 @@ def capture(pid, fixture_tid, path):
     rows = []
     try:
         deadline = time.monotonic() + 1
-        vcpu_tid = find_vcpu(pid)
+        vcpu_tid = find_vcpu(pid, vcpu_name)
         while vcpu_tid is None and time.monotonic() < deadline:
             time.sleep(0.02)
-            vcpu_tid = find_vcpu(pid)
+            vcpu_tid = find_vcpu(pid, vcpu_name)
         if vcpu_tid is None:
-            raise RuntimeError(f"Could not identify the single TCG vCPU thread in QEMU PID {pid}.")
+            raise RuntimeError(f"Could not find the QEMU vCPU thread '{vcpu_name}' in PID {pid}.")
         for tid in (vcpu_tid, fixture_tid):
             handle = open_thread(THREAD_QUERY_LIMITED_INFORMATION, False, tid)
             if not handle:
@@ -118,12 +119,13 @@ def capture(pid, fixture_tid, path):
         close_handle(process)
     path.write_text(json.dumps({
         "qemu_pid": pid, "vcpu_tid": vcpu_tid, "fixture_tid": fixture_tid,
+        "accelerator": accelerator, "vcpu_name": vcpu_name,
         "sampler_priority": "above_normal", "samples": rows,
     }), encoding="utf-8")
 
 
 if __name__ == "__main__":
     try:
-        capture(int(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3]))
+        capture(int(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:])
     except (OSError, RuntimeError) as error:
         sys.exit(str(error))

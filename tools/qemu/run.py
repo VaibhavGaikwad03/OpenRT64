@@ -19,6 +19,7 @@ LAB = Path(os.environ.get("OPENRT64_LAB_DIR") or ROOT / "build" / "lab").resolve
 SDK = LAB / "zephyr-sdk-1.0.1"
 ZEPHYR = LAB / "zephyr"
 QEMU = SDK / "hosttools" / "qemu"
+QEMU_BINARY = QEMU / "qemu-system-x86_64.exe"
 VENV = LAB / "venv" / "Scripts"
 SOEM = LAB / "soem-v2.0.0"
 SOEM_REVISION = "304d1c05eab77dc0d426f1a5cf09c8cc7dc03713"
@@ -90,12 +91,17 @@ def build(app, out, clean, cmake_args=(), *, conf="prj.conf"):
     return locore, main
 
 
-def guest_command(images, cpu_count, *, rdrand=False):
+def guest_command(images, cpu_count, *, rdrand=False, qemu=QEMU_BINARY, accelerator="tcg"):
     locore, main = images
     cpu = "qemu64,+x2apic,mmx,mmxext,sse,sse2" + (",+rdrand" if rdrand else "")
+    machine = "q35,acpi=off"
+    if accelerator == "whpx":
+        machine += ",kernel-irqchip=off"
+    elif accelerator == "tcg":
+        accelerator = "tcg,thread=single"
     return [
-        QEMU / "qemu-system-x86_64.exe", "-L", QEMU / "share",
-        "-machine", "q35,acpi=off", "-accel", "tcg,thread=single",
+        qemu, "-L", qemu.parent / "share",
+        "-machine", machine, "-accel", accelerator,
         "-cpu", cpu, "-m", "32", "-smp", cpu_count,
         "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none",
         "-no-reboot", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -180,6 +186,10 @@ def main():
                         help="scheduled SOEM timing period in microseconds (default: 1000)")
     parser.add_argument("--soem-warmup", action="store_true",
                         help="verify three zero-output exchanges before each SOEM timing phase")
+    parser.add_argument("--soem-accel", choices=("tcg", "whpx"), default="tcg",
+                        help="accelerator for the SOEM guests (default: tcg)")
+    parser.add_argument("--soem-qemu", type=Path, metavar="EXE",
+                        help="Windows QEMU executable for the SOEM guests")
     max_workers = os.cpu_count() or 1
     parser.add_argument("--soem-load-workers", type=int, default=0, metavar="N",
                         help=f"CPU load workers per SOEM timing boot (0 to {max_workers})")
@@ -192,6 +202,12 @@ def main():
         parser.error("A 100 us period requires --target soem-timing")
     if args.soem_warmup and args.target != "soem-timing":
         parser.error("--soem-warmup requires --target soem-timing")
+    custom_qemu = args.soem_qemu is not None
+    if (custom_qemu or args.soem_accel != "tcg") and args.target not in ("soem", "soem-timing"):
+        parser.error("--soem-accel and --soem-qemu apply to --target soem or soem-timing")
+    soem_qemu = args.soem_qemu.resolve() if custom_qemu else QEMU_BINARY
+    if custom_qemu and not soem_qemu.is_file():
+        parser.error(f"QEMU executable unavailable: {soem_qemu}")
     if not 0 <= args.soem_load_workers <= max_workers:
         parser.error(f"--soem-load-workers must be between 0 and {max_workers}")
     if args.soem_load_workers and args.target != "soem-timing":
@@ -201,7 +217,7 @@ def main():
     if " " in str(LAB):
         parser.error("Set OPENRT64_LAB_DIR to a lab directory without spaces and run setup.ps1 there. "
                      "The pinned Zephyr compiler flags use unquoted paths inside the lab.")
-    if not (LAB / ".west" / "config").exists() or not (QEMU / "qemu-system-x86_64.exe").exists():
+    if not (LAB / ".west" / "config").exists() or not QEMU_BINARY.exists():
         parser.error("Run tools/qemu/setup.ps1 first.")
 
     logs = LAB / "logs"
@@ -227,6 +243,9 @@ def main():
         run_ethernet(guest_command(images, "1"), logs / "raw-ethernet.log", QEMU_PASS_STATUS,
                      exchange_raw, "OPENRT64 RAW ETHERNET PASS")
     if args.target in ("soem", "soem-timing"):
+        if custom_qemu or args.soem_accel != "tcg":
+            version = subprocess.check_output([soem_qemu, "--version"], text=True).splitlines()[0]
+            print(f"SOEM accelerator={args.soem_accel} {version} ({soem_qemu})", flush=True)
         timing = args.target == "soem-timing"
         name = args.target if timing else "soem-zephyr"
         fast = args.soem_period_us == 100
@@ -246,6 +265,10 @@ def main():
         images = build(ROOT / "rtos" / "soem", LAB / name, args.clean, build_args,
                        conf="../raw_ethernet/prj.conf")
         log_name = f"{name}-load{args.soem_load_workers}" if args.soem_load_workers else name
+        if custom_qemu:
+            log_name += f"-{args.soem_accel}"
+        elif args.soem_accel == "whpx":
+            log_name += "-whpx-sdk"
         if args.soem_host_trace:
             log_name += "-host"
         if timing:
@@ -253,6 +276,7 @@ def main():
                   f"logical_cpus={max_workers}", flush=True)
         failed = 0
         previous_boot_prime = None
+        command = guest_command(images, "1", rdrand=True, qemu=soem_qemu, accelerator=args.soem_accel)
         for index in range(1, args.repeat + 1):
             marker = "OPENRT64 SOEM TIMING CAPTURED" if timing else "OPENRT64 SOEM PASS"
             log = logs / f"{log_name}-{index:02}.log"
@@ -266,9 +290,10 @@ def main():
                         output.unlink(missing_ok=True)
                 with cpu_load(args.soem_load_workers):
                     startup_prime = run_ethernet(
-                        guest_command(images, "1", rdrand=True), log, QEMU_PASS_STATUS,
+                        command, log, QEMU_PASS_STATUS,
                         partial(exchange_soem, timing=timing, warmup=args.soem_warmup, fixture_log=fixture_log,
-                                previous_boot_prime=previous_boot_prime), marker, thread_log=thread_log)
+                                previous_boot_prime=previous_boot_prime), marker, thread_log=thread_log,
+                        accelerator=args.soem_accel)
                     if not timing:
                         previous_boot_prime = startup_prime
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
