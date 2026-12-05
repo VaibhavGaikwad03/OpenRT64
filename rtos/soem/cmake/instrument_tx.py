@@ -1,6 +1,7 @@
-"""Generate copies of the pinned Zephyr transmit sources with timing probes."""
+"""Generate lab variants of the pinned Zephyr transmit sources."""
 # SPDX-License-Identifier: MIT
 
+import argparse
 from pathlib import Path
 import sys
 
@@ -34,18 +35,39 @@ WITH_ENTRY_MARK = {
 }
 
 
-def instrument(filename, source):
-    for anchor, addition in INSERT_AFTER[filename]:
-        if source.count(anchor) != 1:
-            raise ValueError(f"Expected one {filename} trace anchor: {anchor.strip()!r}")
-        source = source.replace(anchor, WITH_ENTRY_MARK.get(anchor, anchor) + addition, 1)
+def replace_once(source, anchor, replacement, filename):
+    if source.count(anchor) != 1:
+        raise ValueError(f"Expected one {filename} transmit anchor: {anchor.strip()!r}")
+    return source.replace(anchor, replacement, 1)
+
+
+def instrument(filename, source, *, socket_trace=False, no_wait=False):
+    if filename == "eth_e1000.c" or socket_trace:
+        for anchor, addition in INSERT_AFTER[filename]:
+            source = replace_once(source, anchor, WITH_ENTRY_MARK.get(anchor, anchor) + addition, filename)
+    if no_wait:
+        source = replace_once(
+            source, ALLOCATE,
+            '\tconst bool raw_packet_no_wait = IS_ENABLED(CONFIG_NET_SOCKETS_PACKET) &&\n'
+            '\t\tfamily == NET_AF_PACKET && net_context_get_type(context) == NET_SOCK_RAW &&\n'
+            '\t\tK_TIMEOUT_EQ(timeout, K_NO_WAIT);\n'
+            '\tpkt = context_alloc_pkt(context, family, len, raw_packet_no_wait ? K_NO_WAIT : PKT_WAIT_TIME);\n',
+            filename,
+        )
     return source
 
 
 if __name__ == "__main__":
-    original, output = map(Path, sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("original", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--socket-trace", action="store_true")
+    parser.add_argument("--no-wait", action="store_true")
+    args = parser.parse_args()
+    original, output = args.original, args.output
     try:
-        source = instrument(original.name, original.read_text(encoding="utf-8"))
+        source = instrument(original.name, original.read_text(encoding="utf-8"),
+                            socket_trace=args.socket_trace, no_wait=args.no_wait)
     except ValueError as error:
         sys.exit(str(error))
     if not output.exists() or output.read_text(encoding="utf-8") != source:

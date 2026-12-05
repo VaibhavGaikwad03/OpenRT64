@@ -91,7 +91,7 @@ def next_transaction(peer, previous, used_indices, retry_reply=None):
         return request
 
 
-def exchange_soem(peer, *, timing=False, warmup=False, fixture_log=None, previous_boot_prime=None):
+def exchange_soem(peer, *, timing=False, warmup=False, pool_test=False, fixture_log=None, previous_boot_prime=None):
     first = receive_request(peer)
     used_indices = {first[17]}
     reply = status_reply(first, 2, 1)
@@ -112,6 +112,8 @@ def exchange_soem(peer, *, timing=False, warmup=False, fixture_log=None, previou
     fixture_trace = []
     try:
         if timing:
+            if pool_test:
+                previous = exchange_tx_pool_probe(peer, slave, previous)
             previous = exchange_pdo_timing(peer, slave, previous, fixture_trace,
                                            inject_faults=False, warmup=warmup)
             previous = exchange_pdo_timing(peer, slave, previous, fixture_trace,
@@ -229,6 +231,26 @@ def exchange_pdo(peer, slave, previous, *, repeated_cycles, previous_boot_prime)
                   f"wraps={(frames - 1) // PDO_WIRE_INDEX_COUNT} frames={frames}.", flush=True)
             return previous, startup_prime
     raise RuntimeError(f"PDO exchange stopped after {cycle} cycles.")
+
+
+def exchange_tx_pool_probe(peer, slave, previous):
+    before = Datagram.parse(previous)
+    for advance in (1, 2, 2):
+        frame = receive_frame(peer)
+        request = Datagram.parse(frame)
+        _, previous_session, previous_sequence = PDO_CHANNEL.unpack_from(before.data)
+        expected_index = PDO_WIRE_INDEX_FIRST + (before.index - PDO_WIRE_INDEX_FIRST + advance) % PDO_WIRE_INDEX_COUNT
+        if request.command != LRW or slave.state != OP or len(request.data) != PDO_BYTES:
+            raise RuntimeError("Expected an OP process-data request in the TX pool test.")
+        output, session, sequence = PDO_CHANNEL.unpack_from(request.data)
+        if (output != SAFE_OUTPUT or session != previous_session or sequence != previous_sequence + advance or
+                request.index != expected_index):
+            raise RuntimeError("TX pool test expected zero output and no wire frame from the failed send.")
+        send_frame(peer, request.reply(slave.process_data(request), 3))
+        before = request
+    print("SOEM fixture verified zero output before and after TX pool exhaustion and no failed send on the wire.",
+          flush=True)
+    return frame
 
 
 def recovery_request(peer, slave, previous, *, state=None):

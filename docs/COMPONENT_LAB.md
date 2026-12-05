@@ -531,6 +531,35 @@ Allocation took 41.0–62.6 µs and accounted for 94.5–96.8% of each of those 
 
 The audit checked 1,664 slots over 13 boots, including 16 phases with socket probes. The analyzer accepted older HPET and TSC traces and rejected missing, reordered and late socket checkpoints. One separate HPET capture, two uninstrumented SOEM functional boots and the standalone raw Ethernet check passed. The functional retry rejected the previous boot's cached sample. Serial captures and audits are under `logs/soem-packet-transmit`.
 
+#### Transmit pool exhaustion
+
+The `--soem-tx-no-wait` build uses `K_NO_WAIT` for packet allocation when a raw AF_PACKET send already requests `K_NO_WAIT`. It applies the change to a build-local copy of Zephyr's network context source. The stock build uses Zephyr's one-second allocation timeout. The pool test uses the existing scheduled exchange routine with a 1 ms budget outside the measured phases. It holds all transmit buffers for one attempt and all transmit packet objects for another. Each attempt requires one send returning `ENOBUFS`, no receive and no fresh sample.
+
+The guest verifies a fresh zero-output exchange before exhausting the first pool and after releasing each pool. The fixture checks the boot session, process-data sequence and wire index across those exchanges. Each failed send must leave a gap without a frame on the wire. The packet test reacquires the full packet slab after the buffer test to check that the allocation failure returned the packet object.
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+$common = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whpx', '--soem-transport', 'udp')
+& $py .\tools\qemu\run.py @common --soem-tx-pool-test --repeat 3
+& $py .\tools\qemu\run.py @common --soem-tx-pool-test --soem-tx-no-wait --repeat 3
+$probe = @('--soem-tx-trace', '--soem-tx-clock', 'tsc', '--soem-tx-socket')
+& $py .\tools\qemu\run.py @common @probe --soem-period-us 100 --repeat 5
+& $py .\tools\qemu\run.py @common @probe --soem-period-us 100 --soem-tx-no-wait --repeat 5
+```
+
+On 5 December 2026, all 16 WHPX boots captured both phases with QEMU 11.1.0 and UDP loopback. The two three-boot exhaustion groups held all 16 buffers or all four packet objects for each probe. Every attempt returned `ENOBUFS` and the fixture confirmed that no failed send reached the wire. The guest recovered a fresh zero-output sample after each pool was released.
+
+| Exhausted pool | Stock send call | Fail-fast send call |
+| --- | ---: | ---: |
+| Transmit buffers | 1,000.4–1,001.2 ms | 9.6–12.7 µs |
+| Transmit packet objects | 1,000.9–1,002.0 ms | 9.3–12.3 µs |
+
+The complete fail-fast slots took 36.8–38.5 µs. After the exhaustion probes, each 1 ms group delivered 192/192 fresh nominal samples. One stock boot met both 1 ms goals, and the fail-fast boots exceeded the jitter limit.
+
+The 100 µs comparison ran without artificial exhaustion. In the first nominal slot, the median allocation interval fell from 38.13 µs over five stock sends to 2.18 µs over four fail-fast sends. One fail-fast boot reached the admission cutoff before sending. Median whole-call times were 81.6 µs with stock allocation and 79.3 µs with fail-fast allocation. Median time across the e1000 register write was 39.8 µs and 72.5 µs respectively. The groups ran sequentially, and the measured register-write interval varied between the groups. Both groups delivered 0/320 fresh nominal samples at 100 µs.
+
+The audit checked 2,048 slots across the 16 WHPX boots. One separate TCG fail-fast boot passed both exhaustion probes with send times of 142.5 µs for the buffer pool and 20.8 µs for the packet pool. Two WHPX fail-fast functional boots and the default raw Ethernet regression passed. The fixture rejected an unexpected frame during exhaustion, a nonzero recovery output and a changed boot session in separate checks. Serial logs and audits are under `logs/soem-tx-pool`.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

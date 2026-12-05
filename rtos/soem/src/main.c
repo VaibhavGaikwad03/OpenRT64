@@ -3,6 +3,13 @@
 #include <errno.h>
 #include <soem/soem.h>
 #include <zephyr/kernel.h>
+#if OPENRT64_SOEM_TX_POOL_TEST
+/* Zephyr's IPv4-disabled helpers leave parameters unused. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include <zephyr/net/net_pkt.h>
+#pragma GCC diagnostic pop
+#endif
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/sys_io.h>
@@ -688,6 +695,85 @@ static void measure_pdo_slot(struct pdo_loop *loop, struct pdo_slot *sample, int
 	record_pdo_sample(loop, &probe);
 }
 
+#if OPENRT64_SOEM_TX_POOL_TEST
+enum { PDO_POOL_TEST_BUDGET_US = 1000, PDO_STOCK_WAIT_MIN_US = 900000 };
+
+static bool probe_tx_pool(bool buffers)
+{
+	struct net_buf *held_buffers[CONFIG_NET_BUF_TX_COUNT];
+	struct net_pkt *held_packets[CONFIG_NET_PKT_TX_COUNT];
+	const unsigned int capacity = buffers ? ARRAY_SIZE(held_buffers) : ARRAY_SIZE(held_packets);
+	unsigned int held = 0;
+
+	for (; held < capacity; ++held) {
+		if (buffers) {
+			held_buffers[held] = net_pkt_get_reserve_tx_data(1, K_NO_WAIT);
+			if (!held_buffers[held]) {
+				break;
+			}
+		} else {
+			held_packets[held] = net_pkt_alloc(K_NO_WAIT);
+			if (!held_packets[held]) {
+				break;
+			}
+		}
+	}
+
+	struct pdo_slot slot = { .wkc = EC_NOFRAME };
+	if (held == capacity) {
+		struct pdo_loop probe = { 0 };
+		slot.start_cycles = k_cycle_get_64();
+		const int64_t deadline = slot.start_cycles + k_us_to_cyc_ceil64(PDO_POOL_TEST_BUDGET_US);
+		measure_pdo_slot(&probe, &slot, deadline, PDO_SAFE_OUTPUT, false);
+	}
+	for (unsigned int i = 0; i < held; ++i) {
+		if (buffers) {
+			net_buf_unref(held_buffers[i]);
+		} else {
+			net_pkt_unref(held_packets[i]);
+		}
+	}
+
+	const int64_t send_ns = slot.nic.send_end_cycles ?
+		cycle_error_ns(slot.nic.send_end_cycles - slot.nic.send_start_cycles) : -1;
+	const int64_t slot_ns = slot.finish_cycles ?
+		cycle_error_ns(slot.finish_cycles - slot.start_cycles) : -1;
+	const bool duration_ok = OPENRT64_SOEM_TX_NO_WAIT ?
+		(slot_ns > 0 && slot_ns < PDO_POOL_TEST_BUDGET_US * NSEC_PER_USEC) :
+		send_ns >= PDO_STOCK_WAIT_MIN_US * NSEC_PER_USEC;
+	const bool passed = held == capacity && slot.nic.send_attempts == 1 &&
+		slot.nic.send_errno == ENOBUFS && slot.nic.receive_cycles == 0 &&
+		slot.wkc == EC_NOFRAME && !slot.fresh && duration_ok;
+	printk("PDO TX_POOL %s mode=%s held=%u capacity=%u errno=%d attempts=%u fresh=%u "
+	       "send_ns=%lld slot_ns=%lld result=%s\n", buffers ? "buffer" : "packet",
+	       OPENRT64_SOEM_TX_NO_WAIT ? "no_wait" : "stock", held, capacity, slot.nic.send_errno,
+	       slot.nic.send_attempts, (unsigned int)slot.fresh, (long long)send_ns,
+	       (long long)slot_ns, passed ? "PASS" : "FAIL");
+	return passed;
+}
+
+static bool verify_pool_safe_output(void)
+{
+	struct pdo_sample sample = { 0 };
+	return exchange_pdo(&sample, PDO_SAFE_OUTPUT, PDO_RECOVERY_BUDGET_US) == PDO_EXPECTED_WKC &&
+	       sample.fresh && sample.value == PDO_SAFE_INPUT;
+}
+
+static bool test_tx_pool_backpressure(void)
+{
+	if (!verify_pool_safe_output()) {
+		return false;
+	}
+	/* Reacquiring the entire packet slab after buffer exhaustion checks that it was released. */
+	const bool buffers = probe_tx_pool(true);
+	if (!verify_pool_safe_output()) {
+		return false;
+	}
+	const bool packets = probe_tx_pool(false);
+	return verify_pool_safe_output() && buffers && packets;
+}
+#endif
+
 static bool warm_up_pdo(struct pdo_loop *loop, const char *phase)
 {
 	inhibit_pdo(loop);
@@ -925,6 +1011,12 @@ static bool check_pdo(void)
 		}
 	}
 	printk("SOEM pdo_repeated passing=%u total=%u\n", valid_cycles, PDO_REPEATED_CYCLES);
+#if OPENRT64_SOEM_TX_POOL_TEST
+	if (!test_tx_pool_backpressure()) {
+		printk("SOEM PDO transmit pool test failed\n");
+		return false;
+	}
+#endif
 	if (OPENRT64_SOEM_TIMING) {
 		const bool nominal = measure_pdo_phase(&loop, false);
 		const bool faults = nominal && measure_pdo_phase(&loop, true);

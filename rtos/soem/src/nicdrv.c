@@ -230,6 +230,11 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
 		active_tx_trace->tsc_send_end = openrt64_tx_tsc();
 	}
 #endif
+#if OPENRT64_SOEM_TX_POOL_TEST
+	if (timing) {
+		timing->send_errno = sent < 0 ? errno : 0;
+	}
+#endif
 	if (timing || wire_index >= EC_MAXBUF) {
 		const uint64_t finished = k_cycle_get_64();
 		if (timing) {

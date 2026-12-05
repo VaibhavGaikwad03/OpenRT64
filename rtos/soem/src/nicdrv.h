@@ -24,6 +24,9 @@ struct pdo_nic_timing {
 	int64_t receive_cycles;
 	unsigned int send_attempts;
 	bool send_cutoff;
+#if OPENRT64_SOEM_TX_POOL_TEST
+	int send_errno;
+#endif
 #if OPENRT64_SOEM_TX_TRACE
 	int64_t tx_cycles[OPENRT64_SOEM_TX_SOCKET ? OPENRT64_TX_POINT_COUNT : OPENRT64_TX_ALLOC_START];
 #endif

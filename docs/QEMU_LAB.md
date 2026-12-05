@@ -23,6 +23,8 @@ Pair `--soem-tx-trace` with `--soem-tx-clock tsc` to use the x86 timestamp count
 
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 
+Use `--soem-tx-no-wait` to try fail-fast allocation for nonblocking raw packet sends. Add `--soem-tx-pool-test` to a timing run to exercise full transmit buffer and packet pools before the measured phases. Run the pool test with and without the fail-fast option to compare the allocation policies. [Transmit pool exhaustion](COMPONENT_LAB.md#transmit-pool-exhaustion)
+
 ## Live IVSHMEM control lab
 
 The launcher uses the normal Zephyr SDK and a separate Windows QEMU build with user networking. It boots Alpine 3.24.4 in RAM, installs QEMU and the C compiler inside Alpine, then runs the IVSHMEM-enabled Zephyr guest under Linux QEMU. The Windows QEMU 11.1.0 build used for UEFI preflight has the required network backend. The SDK's bundled Windows QEMU 10.0.2 lacks that backend. [Windows QEMU build and prior preflight](WINDOWS_HOSTED_LAB.md#xen-uefi-and-tpm-preflight-on-the-second-workstation)

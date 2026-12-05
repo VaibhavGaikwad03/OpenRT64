@@ -9,11 +9,11 @@ function(add_tx_trace_source target relative_source)
 
   file(MAKE_DIRECTORY "${trace_dir}")
   execute_process(
-    COMMAND "${Python3_EXECUTABLE}" "${instrument}" "${original}" "${trace_dir}/${filename}"
+    COMMAND "${Python3_EXECUTABLE}" "${instrument}" "${original}" "${trace_dir}/${filename}" ${ARGN}
     COMMAND_ERROR_IS_FATAL ANY
   )
 
-  # Replace the target's source with the instrumented copy in this build only.
+  # Replace the target's source with the generated copy in this build only.
   get_target_property(target_sources ${target} SOURCES)
   get_target_property(target_dir ${target} SOURCE_DIR)
   foreach(source IN LISTS target_sources)

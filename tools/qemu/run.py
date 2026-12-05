@@ -204,6 +204,10 @@ def main():
                         help="clock for e1000 transmit checkpoints (default: hpet)")
     parser.add_argument("--soem-tx-socket", action="store_true",
                         help="break down packet allocation and copy with the TSC transmit probes")
+    parser.add_argument("--soem-tx-no-wait", action="store_true",
+                        help="use fail-fast allocation on nonblocking raw packet sends")
+    parser.add_argument("--soem-tx-pool-test", action="store_true",
+                        help="exhaust transmit buffers and packet objects before the scheduling phases")
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
@@ -232,6 +236,10 @@ def main():
         parser.error("--soem-tx-clock requires --soem-tx-trace")
     if args.soem_tx_socket and not tx_tsc:
         parser.error("--soem-tx-socket requires --soem-tx-clock tsc")
+    if args.soem_tx_no_wait and args.target not in ("soem", "soem-timing"):
+        parser.error("--soem-tx-no-wait applies to --target soem or soem-timing")
+    if args.soem_tx_pool_test and args.target != "soem-timing":
+        parser.error("--soem-tx-pool-test requires --target soem-timing")
     if " " in str(LAB):
         parser.error("Set OPENRT64_LAB_DIR to a lab directory without spaces and run setup.ps1 there. "
                      "The pinned Zephyr compiler flags use unquoted paths inside the lab.")
@@ -277,6 +285,10 @@ def main():
             name += "-tx-tsc" if tx_tsc else "-tx"
         if args.soem_tx_socket:
             name += "-socket"
+        if args.soem_tx_no_wait:
+            name += "-no-wait"
+        if args.soem_tx_pool_test:
+            name += "-pool"
         build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
                       f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
                       f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
@@ -284,6 +296,8 @@ def main():
                       f"-DOPENRT64_SOEM_TX_TRACE={'ON' if args.soem_tx_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_TX_TSC={'ON' if tx_tsc else 'OFF'}",
                       f"-DOPENRT64_SOEM_TX_SOCKET={'ON' if args.soem_tx_socket else 'OFF'}",
+                      f"-DOPENRT64_SOEM_TX_NO_WAIT={'ON' if args.soem_tx_no_wait else 'OFF'}",
+                      f"-DOPENRT64_SOEM_TX_POOL_TEST={'ON' if args.soem_tx_pool_test else 'OFF'}",
                       f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
         if fast:
             build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")
@@ -318,7 +332,8 @@ def main():
                 with cpu_load(args.soem_load_workers):
                     startup_prime = run_ethernet(
                         command, log, QEMU_PASS_STATUS,
-                        partial(exchange_soem, timing=timing, warmup=args.soem_warmup, fixture_log=fixture_log,
+                        partial(exchange_soem, timing=timing, warmup=args.soem_warmup,
+                                pool_test=args.soem_tx_pool_test, fixture_log=fixture_log,
                                 previous_boot_prime=previous_boot_prime), marker, thread_log=thread_log,
                         accelerator=args.soem_accel, transport=args.soem_transport or "tcp")
                     if not timing:
