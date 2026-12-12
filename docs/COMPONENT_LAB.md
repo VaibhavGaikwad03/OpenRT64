@@ -665,7 +665,28 @@ The four 1 ms boots recorded 256/256 fresh nominal slots. The fixture intentiona
 
 The trace includes clock reads, frame fingerprinting and file output and can affect timing. With the model events disabled in the same QEMU build, four 100 µs boots delivered zero fresh nominal samples and two 1 ms boots delivered 128/128. Two SOEM functional boots and the default raw Ethernet regression passed. The standalone audit accepted all 19 new timing captures, including the initial smoke run and trace-disabled controls, and the ten prior wire captures. The new logs and audits are under `logs/soem-e1000-model`.
 
-Time from the guest's transmit register write to QEMU's request delivery to the fixture remains to be measured. Physical interrupt routing and timing remain open.
+The transmit measurements below cover time from the guest register write to the fixture's request read. Physical interrupt routing and timing remain open.
+
+#### QEMU e1000 transmit and fixture delivery
+
+The WHPX model trace timestamps the TDT handler, the beginning and end of QEMU's network send call, and completion of the handler's transmit work. These timestamps and the fixture's completed request read use Windows QPC. The TSC build prints the absolute guest timestamps it already takes before and after the TDT register write. The audit checks every scheduled guest TDT write against a single model event and a PCAP-verified fixture request. The handler runs within the guest MMIO bracket, so its timestamps constrain the host-to-guest clock offset for the configured WHPX run. The audit intersects those bounds across the phase and combines them with receive-side bounds for reply comparisons. [Capture commands](QEMU_LAB.md#build-qemu-with-the-e1000-model-trace) · [Pinned QEMU WHPX implementation](https://github.com/qemu/qemu/blob/e470268ff446ec56728215a987ed166d5ed8fb64/target/i386/whpx/whpx-all.c)
+
+On 12 December 2026, eight 100 µs boots produced 30 scheduled requests and replies across the two WHPX interrupt controller modes. The 80 µs cutoff had passed for 20 requests when the fixture read them. Two arrived before cutoff and eight had ambiguous ordering. QEMU began its network send call before cutoff for 25 requests, after cutoff for two and at an uncertain time for three. All 30 replies reached the e1000 receive handler after cutoff. The median phase clock uncertainty narrowed from 117.8 µs using receive-side anchors alone to 26.4 µs with the TDT anchors.
+
+| 100 µs transmit stage | Median | Range |
+| --- | ---: | ---: |
+| Guest TDT write bracket | 51.3 µs | 21.0–435.1 µs |
+| QEMU TDT handler work | 32.6 µs | 10.3–99.8 µs |
+| QEMU handler entry to network send call | 0.6 µs | 0.2–1.6 µs |
+| QEMU network send call | 31.2 µs | 9.7–96.3 µs |
+| QEMU network send entry to fixture request read | 56.4 µs | 14.7–126.8 µs |
+| QEMU network send return to fixture request read | 24.6 µs | 2.0–55.2 µs |
+
+The network call includes QEMU's packet filters, the PCAP file write and the loopback backend. Its duration and fixture delivery can overlap because the fixture runs on a separate thread. The measurement covers the instrumented process and leaves the packet filter and Windows socket costs combined. The time outside the handler within the guest TDT bracket also includes the MMIO exit and return and the model log emission.
+
+All 402 scheduled requests in the four 1 ms controls reached the fixture before the 800 µs cutoff. The guest recorded 255/256 fresh nominal samples, and one of four boots met both nominal timing goals. The fixture withheld four fault-phase replies. The guest observed 397 of the 398 emitted replies before cutoff and matched 393. The 1 ms model network call took a median 18.9 µs, and the clock offset intervals were 18.0–24.4 µs wide.
+
+The audit checked 1,536 slots across the 12 boots and verified safe-output recovery in every boot. It rejected removed or duplicated TDT records, multi-frame TDT writes, impossible timestamp order and a missing fixture record. The initial smoke boot, a receive-only model capture, two functional SOEM boots and the default raw Ethernet regression passed. Results and replay logs are under `logs/soem-e1000-model-tx`.
 
 #### Timing stages under Windows CPU load
 

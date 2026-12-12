@@ -919,10 +919,12 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 			cycle_error_ns(entry->finish_cycles - nic->receive_cycles) : -1));
 #if OPENRT64_SOEM_TX_TSC
 		printk("PDO TX %s slot=%u driver_ticks=%lld tdt_ticks=%lld tdt_return_ticks=%lld "
-		       "desc_status_ticks=%lld call_ticks=%lld\n", name, i,
+		       "desc_status_ticks=%lld call_ticks=%lld tdt_enter=%llu tdt_exit=%llu\n", name, i,
 		       tx_offset(nic, OPENRT64_TX_DRIVER_ENTRY), tx_offset(nic, OPENRT64_TX_TDT_WRITE),
 		       tx_offset(nic, OPENRT64_TX_TDT_RETURN), tx_offset(nic, OPENRT64_TX_DESC_STATUS),
-		       (long long)(nic->tsc_send_end ? nic->tsc_send_end - nic->tsc_send_start : -1));
+		       (long long)(nic->tsc_send_end ? nic->tsc_send_end - nic->tsc_send_start : -1),
+		       (unsigned long long)nic->tx_cycles[OPENRT64_TX_TDT_WRITE],
+		       (unsigned long long)nic->tx_cycles[OPENRT64_TX_TDT_RETURN]);
 #elif OPENRT64_SOEM_TX_TRACE
 		printk("PDO TX %s slot=%u driver_ns=%lld tdt_ns=%lld tdt_return_ns=%lld desc_status_ns=%lld\n",
 		       name, i, tx_offset(nic, OPENRT64_TX_DRIVER_ENTRY),

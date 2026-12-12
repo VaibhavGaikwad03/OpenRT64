@@ -69,6 +69,8 @@ $qemu = "$qemuLab/build-headless/qemu-system-x86_64.exe"
 
 The `-model` serial log has a fourth sidecar, `.e1000.log`. Keep all four files for offline analysis with `tools/qemu/correlate_pdo.py`. The capture uses Windows QPC for device model timestamps and checks them against the loopback fixture and guest descriptor observations. The trace patch targets the pinned QEMU source and retains the upstream e1000 file's LGPL terms.
 
+Add `--soem-model-tx-trace` to the WHPX command to capture the e1000 transmit descriptor tail register (TDT) handler and QEMU's network send. The patched QEMU must list `e1000_openrt64_tx` in `-trace help`. The option adds `-tx` to the model log basename and uses the same four files. The runner checks every scheduled guest TDT write against the captured request and its fixture record. Omit `--soem-period-us 100` for the 1 ms control. [Transmit timing results](COMPONENT_LAB.md#qemu-e1000-transmit-and-fixture-delivery)
+
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 
 Use `--soem-tx-no-wait` to try fail-fast allocation for nonblocking raw packet sends. Add `--soem-tx-pool-test` to a timing run to exercise full transmit buffer and packet pools before the measured phases. Run the pool test with and without the fail-fast option to compare the allocation policies. [Transmit pool exhaustion](COMPONENT_LAB.md#transmit-pool-exhaustion)
