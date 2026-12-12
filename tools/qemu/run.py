@@ -219,6 +219,8 @@ def main():
                         help="capture e1000 model writeback and RX pin edges using patched Windows QEMU")
     parser.add_argument("--soem-model-tx-trace", action="store_true",
                         help="trace the e1000 TDT handler and network send in the WHPX model capture")
+    parser.add_argument("--soem-model-net-trace", action="store_true",
+                        help="time the PCAP filter and Windows UDP send inside the QEMU transmit call")
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
@@ -256,6 +258,8 @@ def main():
         parser.error("--soem-wire-trace requires --soem-rx-trace")
     if args.soem_model_tx_trace and not (args.soem_model_trace and args.soem_accel == "whpx"):
         parser.error("--soem-model-tx-trace requires --soem-model-trace and --soem-accel whpx")
+    if args.soem_model_net_trace and not (args.soem_model_tx_trace and args.soem_transport == "udp"):
+        parser.error("--soem-model-net-trace requires --soem-model-tx-trace and --soem-transport udp")
     if args.soem_model_trace:
         if not args.soem_wire_trace or not custom_qemu:
             parser.error("--soem-model-trace requires --soem-wire-trace and a patched --soem-qemu")
@@ -263,6 +267,8 @@ def main():
         required_events = {"e1000_openrt64_rx", "e1000_openrt64_irq"}
         if args.soem_model_tx_trace:
             required_events.add("e1000_openrt64_tx")
+        if args.soem_model_net_trace:
+            required_events.add("e1000_openrt64_net")
         if not required_events.issubset(events):
             parser.error("--soem-model-trace requires the OpenRT64 QEMU e1000 trace patch")
     if args.soem_tx_no_wait and args.target not in ("soem", "soem-timing"):
@@ -358,6 +364,8 @@ def main():
             log_name += "-model"
         if args.soem_model_tx_trace:
             log_name += "-tx"
+        if args.soem_model_net_trace:
+            log_name += "-net"
         if timing:
             print(f"SOEM timing period_us={args.soem_period_us} load_workers={args.soem_load_workers} "
                   f"logical_cpus={max_workers}", flush=True)
@@ -377,6 +385,8 @@ def main():
                                      "-trace", "enable=e1000_openrt64_irq"))
                 if args.soem_model_tx_trace:
                     boot_command.extend(("-trace", "enable=e1000_openrt64_tx"))
+                if args.soem_model_net_trace:
+                    boot_command.extend(("-trace", "enable=e1000_openrt64_net"))
             if args.soem_host_trace or args.soem_wire_trace:
                 fixture_log = log.with_suffix(".fixture.json")
             if args.soem_host_trace:
@@ -406,7 +416,8 @@ def main():
                     if args.soem_wire_trace:
                         try:
                             audit_wire(log, lines, required=True, require_model=args.soem_model_trace,
-                                       require_transmit=args.soem_model_tx_trace)
+                                       require_transmit=args.soem_model_tx_trace,
+                                       require_network=args.soem_model_net_trace)
                         except (KeyError, ValueError) as error:
                             raise RuntimeError(f"Invalid QEMU PDO capture: {error}") from error
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:

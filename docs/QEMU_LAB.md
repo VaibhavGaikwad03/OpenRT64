@@ -71,6 +71,8 @@ The `-model` serial log has a fourth sidecar, `.e1000.log`. Keep all four files 
 
 Add `--soem-model-tx-trace` to the WHPX command to capture the e1000 transmit descriptor tail register (TDT) handler and QEMU's network send. The patched QEMU must list `e1000_openrt64_tx` in `-trace help`. The option adds `-tx` to the model log basename and uses the same four files. The runner checks every scheduled guest TDT write against the captured request and its fixture record. Omit `--soem-period-us 100` for the 1 ms control. [Transmit timing results](COMPONENT_LAB.md#qemu-e1000-transmit-and-fixture-delivery)
 
+Pair `--soem-model-net-trace` with `--soem-model-tx-trace --soem-transport udp` to time the PCAP filter, its `writev` and the Windows UDP send for each scheduled request. Rebuild the patched QEMU so `-trace help` lists `e1000_openrt64_net`. The same four capture files use a `-net` suffix in the basename. Packet capture stays enabled for the byte-for-byte audit. [PCAP and UDP send results](COMPONENT_LAB.md#pcap-capture-and-windows-udp-send)
+
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 
 Use `--soem-tx-no-wait` to try fail-fast allocation for nonblocking raw packet sends. Add `--soem-tx-pool-test` to a timing run to exercise full transmit buffer and packet pools before the measured phases. Run the pool test with and without the fail-fast option to compare the allocation policies. [Transmit pool exhaustion](COMPONENT_LAB.md#transmit-pool-exhaustion)

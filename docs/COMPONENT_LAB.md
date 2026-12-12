@@ -688,6 +688,27 @@ All 402 scheduled requests in the four 1 ms controls reached the fixture before 
 
 The audit checked 1,536 slots across the 12 boots and verified safe-output recovery in every boot. It rejected removed or duplicated TDT records, multi-frame TDT writes, impossible timestamp order and a missing fixture record. The initial smoke boot, a receive-only model capture, two functional SOEM boots and the default raw Ethernet regression passed. Results and replay logs are under `logs/soem-e1000-model-tx`.
 
+#### PCAP capture and Windows UDP send
+
+The optional network-stage probe follows the e1000 transmit buffer through QEMU's PCAP filter and UDP backend on the sending thread. It uses Windows QPC around the capture work, the filter's `writev` call and the UDP send wrapper. The e1000 handler logs these timestamps after the network call returns. The audit joins the record to the same TDT transmission and fixture request, checks the byte counts and requires the PCAP write and UDP send to occur in order within the network call. [Capture commands](QEMU_LAB.md#build-qemu-with-the-e1000-model-trace) · [Pinned PCAP filter](https://github.com/qemu/qemu/blob/e470268ff446ec56728215a987ed166d5ed8fb64/net/dump.c) · [Pinned UDP backend](https://github.com/qemu/qemu/blob/e470268ff446ec56728215a987ed166d5ed8fb64/net/dgram.c)
+
+On 12 December 2026, eight 100 µs WHPX boots produced 26 scheduled requests across the two interrupt controller modes. The UDP send took longer than the PCAP filter for every request. At UDP send entry, 16 requests were ahead of the 80 µs cutoff, one was after it and nine were uncertain. By fixture read, 20 requests had passed cutoff, two were ahead of it and four were uncertain. All 26 replies reached the guest after cutoff.
+
+| 100 µs transmit interval | Median | Range |
+| --- | ---: | ---: |
+| PCAP filter | 14.1 µs | 3.5–36.3 µs |
+| PCAP `writev`, within the filter | 12.3 µs | 3.1–32.3 µs |
+| PCAP filter exit to UDP send entry | 0.3 µs | 0.1–1.0 µs |
+| Windows UDP send | 30.8 µs | 5.6–76.7 µs |
+| UDP send entry to fixture read | 48.3 µs | 9.1–144.0 µs |
+| UDP send return to fixture read | 25.2 µs | −13.1–86.9 µs |
+
+The fixture read two requests before the sender returned, so the UDP send and fixture delivery intervals can overlap. These measurements include time during which Windows can preempt either thread. A capture-disabled control and fixture wake-up measurements would help assess the effect of packet capture on deadlines and attribute the remaining delay.
+
+Across four 1 ms control boots, all 349 requests reached the fixture before cutoff. The median PCAP filter took 7.8 µs and the median UDP send took 15.5 µs. The guest accepted 256/256 fresh nominal samples. All four boots exceeded the nominal jitter limit.
+
+The 12 network-stage boots used one vCPU, local UDP and no added CPU load. They verified safe-output recovery in all 24 phases. The audit rejected missing or duplicated network-stage records, short PCAP and UDP writes, and impossible timestamp order. The initial smoke capture, a transmit capture with the new network events disabled, two functional SOEM boots and the raw Ethernet regression passed. Logs are under `logs/soem-e1000-model-net`.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

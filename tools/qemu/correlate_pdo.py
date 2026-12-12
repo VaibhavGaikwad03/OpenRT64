@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby, pairwise
 import json
 from pathlib import Path
@@ -19,6 +19,7 @@ HPET_TICK_NS = 10
 NS_PER_SECOND = 1_000_000_000
 QPC_ROUNDING_NS = 100
 E1000_ICR_RXT0 = 1 << 7
+PCAP_RECORD_HEADER_BYTES = 16
 
 
 @dataclass(frozen=True)
@@ -40,11 +41,22 @@ class ModelSample:
 
 
 @dataclass(frozen=True)
+class ModelNetworkSend:
+    dump_enter: int
+    write_enter: int
+    write_exit: int
+    dump_exit: int
+    udp_enter: int
+    udp_exit: int
+
+
+@dataclass(frozen=True)
 class ModelTransmit:
     entered: int
     submit: int
     submitted: int
     finished: int
+    network: ModelNetworkSend | None = None
 
 
 @dataclass(frozen=True)
@@ -64,15 +76,34 @@ def frame_fingerprint(frame):
     return value
 
 
-def read_model_trace(path):
-    """Read receive writebacks, RX pin edges, and optional TDT transmissions."""
+def read_model_trace(path, *, require_network=False):
+    """Read e1000 writebacks, pin edges and optional transmit stage records."""
     with path.open("rb") as fp:
         raw = fp.read(1024 * 1024 + 1)
     if not raw or len(raw) > 1024 * 1024 or not raw.endswith(b"\n"):
         raise ValueError("Missing, oversized or truncated e1000 model trace.")
     frames, edges = {}, {}
     transmits = defaultdict(list)
+    network_count = 0
     for line in raw.decode("ascii").splitlines():
+        network = re.fullmatch(
+            r"e1000_openrt64_net fingerprint=([0-9a-f]{16}) size=(\d+) dump_enter=(\d+) "
+            r"write_enter=(\d+) write_exit=(\d+) dump_exit=(\d+) udp_enter=(\d+) udp_exit=(\d+) "
+            r"written=(-?\d+) sent=(-?\d+)", line)
+        if network:
+            size, *stamps, written, sent = map(int, network.groups()[1:])
+            key = (size, int(network[1], 16))
+            sends = transmits.get(key)
+            if (not sends or sends[-1].network is not None or
+                    written != size + PCAP_RECORD_HEADER_BYTES or sent != size):
+                raise ValueError("Missing matching TDT event or incomplete PCAP/UDP write.")
+            last = sends[-1]
+            points = [last.submit, *stamps, last.submitted]
+            if points != sorted(points):
+                raise ValueError("Invalid ordering of PCAP and UDP send timestamps.")
+            sends[-1] = replace(last, network=ModelNetworkSend(*stamps))
+            network_count += 1
+            continue
         tx = re.fullmatch(
             r"e1000_openrt64_tx fingerprint=([0-9a-f]{16}) size=(\d+) count=(\d+) "
             r"entered=(\d+) submit=(\d+) submitted=(\d+) finished=(\d+)", line)
@@ -105,6 +136,9 @@ def read_model_trace(path):
             edges[ident] = asserted
     if not frames or edges.keys() - frames.keys():
         raise ValueError("Missing e1000 receive completions.")
+    if (require_network or network_count) and (
+            not network_count or network_count != sum(map(len, transmits.values()))):
+        raise ValueError("Incomplete e1000 network-stage trace.")
     captures = defaultdict(list)
     for ident, (key, ingress, dd_start, writeback, high) in frames.items():
         asserted = edges.get(ident)
@@ -239,10 +273,10 @@ def pcap_frames(path):
     frames = Counter()
     offset = 24
     while offset < len(data):
-        if offset + 16 > len(data):
+        if offset + PCAP_RECORD_HEADER_BYTES > len(data):
             raise ValueError("Truncated QEMU PCAP record header.")
         _, usec, captured, original = struct.unpack_from(byte_order + "IIII", data, offset)
-        start = offset + 16
+        start = offset + PCAP_RECORD_HEADER_BYTES
         offset = start + captured
         if not 14 <= captured == original <= snaplen or offset > len(data) or usec >= 1_000_000:
             raise ValueError("Truncated or invalid QEMU PCAP Ethernet frame.")
@@ -302,7 +336,8 @@ def transmit_sample(row, marks, anchors, frequency, model, cutoff):
             exit_tick - enter == int(marks["tdt_return_ticks"]) - int(marks["tdt_ticks"])):
         raise ValueError("Missing or inconsistent absolute guest TDT bracket.")
     received = row["received_ns"]
-    if received < model.submit - QPC_ROUNDING_NS:
+    earliest_send = model.network.udp_enter if model.network is not None else model.submit
+    if received < earliest_send - QPC_ROUNDING_NS:
         raise ValueError("Fixture observed a request before the e1000 model submitted it.")
     return TransmitSample(model, exit_tick - enter, guest_hpet_bounds(enter, anchors, frequency),
                           guest_hpet_bounds(exit_tick, anchors, frequency), received, cutoff)
@@ -315,6 +350,7 @@ def describe_model_transmits(phase, samples, frequency):
     lower = max(s.model.finished - s.after[1] - QPC_ROUNDING_NS for s in samples.values())
     upper = min(s.model.entered - s.before[0] + QPC_ROUNDING_NS for s in samples.values())
     stages = {}
+    network_stages = {}
     cutoff_report = Counter()
     ns_per_tick = 2 * NS_PER_SECOND / sum(frequency)
     for slot, sample in samples.items():
@@ -322,8 +358,17 @@ def describe_model_transmits(phase, samples, frequency):
         stages[slot] = (sample.guest_ticks * ns_per_tick, tx.finished - tx.entered,
                         tx.submit - tx.entered, tx.submitted - tx.submit, tx.finished - tx.submitted,
                         sample.fixture_received - tx.submit, sample.fixture_received - tx.submitted)
+        if tx.network is not None:
+            net = tx.network
+            network_stages[slot] = (net.dump_exit - net.dump_enter, net.write_exit - net.write_enter,
+                                    net.udp_enter - net.dump_exit, net.udp_exit - net.udp_enter,
+                                    sample.fixture_received - net.udp_enter,
+                                    sample.fixture_received - net.udp_exit)
         if lower <= upper:
-            for label, timestamp in (("submit", tx.submit), ("fixture", sample.fixture_received)):
+            boundaries = [("submit", tx.submit), ("fixture", sample.fixture_received)]
+            if tx.network is not None:
+                boundaries.append(("udp", tx.network.udp_enter))
+            for label, timestamp in boundaries:
                 if timestamp < sample.cutoff + lower:
                     cutoff_report[f"{label}_before"] += 1
                 elif timestamp >= sample.cutoff + upper:
@@ -333,10 +378,15 @@ def describe_model_transmits(phase, samples, frequency):
     width = str(upper - lower) if lower <= upper else "unresolved"
     fields = ("submit_before", "submit_after", "submit_uncertain", "fixture_before", "fixture_after",
               "fixture_uncertain")
+    if network_stages:
+        fields += ("udp_before", "udp_after", "udp_uncertain")
     print(f"  model_tx {phase} requests={len(samples)} offset_width_ns={width} " +
           " ".join(f"{field}={cutoff_report[field]}" for field in fields))
     print_stage_durations(("guest_tdt", "model_tdt", "entry_to_submit", "network_call", "send_return_to_exit",
                            "submit_to_fixture", "send_return_to_fixture"), stages)
+    if network_stages:
+        print_stage_durations(("pcap_filter", "pcap_writev", "filter_exit_to_udp", "udp_send",
+                               "udp_enter_to_fixture", "udp_return_to_fixture"), network_stages)
     return lower, upper
 
 
@@ -457,17 +507,17 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
     return model_samples
 
 
-def audit_wire(log, lines, *, required=False, require_model=False, require_transmit=False):
+def audit_wire(log, lines, *, required=False, require_model=False, require_transmit=False, require_network=False):
     capture = log.with_suffix(".pcap")
     model_path = log.with_suffix(".e1000.log")
-    use_model = require_model or require_transmit or model_path.exists()
+    use_model = require_model or require_transmit or require_network or model_path.exists()
     if not (required or use_model or capture.exists() or any(line.startswith("PDO WIRE_COUNT ") for line in lines)):
         return
     frames = pcap_frames(capture)
     fixture = read_sidecar(log, ".fixture.json", None)
     if fixture is None:
         raise ValueError("Missing fixture sidecar for the QEMU capture.")
-    model, tx = read_model_trace(model_path) if use_model else (None, None)
+    model, tx = read_model_trace(model_path, require_network=require_network) if use_model else (None, None)
     if require_transmit and not tx:
         raise ValueError("Missing e1000 model TDT events.")
     return {phase: describe_wire_phase(lines, phase,
