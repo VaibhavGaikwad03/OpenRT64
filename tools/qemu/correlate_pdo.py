@@ -107,7 +107,7 @@ def checked_tx_marks(marks, boundary, label):
     return seen
 
 
-def print_tx_durations(names, completed):
+def print_stage_durations(names, completed):
     if completed:
         medians = [median(stage) for stage in zip(*completed.values())]
         print("    medians_ns " + " ".join(f"{name}={value:g}" for name, value in zip(names, medians)))
@@ -115,12 +115,40 @@ def print_tx_durations(names, completed):
         print("    first_slot_ns " + " ".join(f"{name}={value:g}" for name, value in zip(names, completed[0])))
 
 
-def describe_tx_stages(lines, phase, slots, *, require_tsc=False, require_socket=False):
+def describe_rx_stages(rows, phase, slots, anchors, ns_per_tick):
+    if [int(row["slot"]) for row in rows] != list(slots):
+        raise ValueError(f"Incomplete or unordered {phase} e1000 receive trace.")
+    begin, end = int(anchors[1]["before"]), int(anchors[2]["after"])
+    fresh = {}
+    matched = 0
+    irq_before_send_return = 0
+    points = ("irq", "descriptor", "handoff", "worker", "queue", "read")
+    for slot, row in zip(slots, rows):
+        stamps = tuple(int(row[point]) for point in points)
+        send_return = int(row["send_return"])
+        if int(slots[slot]["receive_ns"]) < 0:
+            if any(stamps) or send_return:
+                raise ValueError(f"Unexpected {phase} receive trace for unmatched slot {slot}.")
+            continue
+        if not (begin <= stamps[0] and stamps[-1] <= end and
+                begin <= send_return <= stamps[-1] and list(stamps) == sorted(stamps)):
+            raise ValueError(f"Missing or unordered {phase} receive timestamps for slot {slot}.")
+        matched += 1
+        if slots[slot]["fresh"] == "1":
+            irq_before_send_return += stamps[0] < send_return
+            fresh[slot] = [(right - left) * ns_per_tick for left, right in pairwise((send_return, *stamps))]
+    print(f"  e1000 receive matched={matched} fresh={len(fresh)} irq_before_send_return={irq_before_send_return}")
+    print_stage_durations(("send_return_to_irq", "irq_to_descriptor", "descriptor_to_handoff",
+                           "handoff_to_worker", "worker_to_queue", "queue_to_read"), fresh)
+
+
+def describe_tx_stages(lines, phase, slots, *, require_tsc=False, require_socket=False, require_rx=False):
     rows = phase_rows(lines, "TX", phase)
     clock = phase_rows(lines, "TX_CLOCK", phase)
     anchors = phase_rows(lines, "TX_ANCHOR", phase)
     socket_rows = phase_rows(lines, "TX_SOCKET", phase)
-    if not (rows or clock or anchors or socket_rows or require_tsc or require_socket):
+    rx_rows = phase_rows(lines, "RX", phase)
+    if not (rows or clock or anchors or socket_rows or rx_rows or require_tsc or require_socket or require_rx):
         return
     if (len(clock) != 1 or len(slots) != 64 or
             [int(row["slot"]) for row in rows] != list(slots)):
@@ -180,10 +208,15 @@ def describe_tx_stages(lines, phase, slots, *, require_tsc=False, require_socket
 
     print(f"  e1000 complete={len(completed)}/{sends} {('tsc' if tsc else 'hpet')}_read_pair_min_ns="
           f"{read_pair * ns_per_unit:g}{calibration}")
-    print_tx_durations(names, completed)
+    print_stage_durations(names, completed)
     if socket_trace == "1":
         print(f"  packet_socket complete={len(socket_completed)}/{sends}")
-        print_tx_durations(socket_names, socket_completed)
+        print_stage_durations(socket_names, socket_completed)
+    rx_trace = clock[0].get("rx_trace", "0")
+    if rx_trace == "1" and tsc:
+        describe_rx_stages(rx_rows, phase, slots, anchors, ns_per_unit)
+    elif rx_trace != "0" or rx_rows or require_rx:
+        raise ValueError(f"Missing or invalid {phase} e1000 receive trace.")
 
 
 def clock_bounds(slots, fixture):
@@ -267,6 +300,23 @@ def describe_slot(slots, fixture, bounds, counters):
               f"flat vCPU={vcpu} fixture={peer}")
 
 
+def describe_replies(slots, fixture):
+    if not slots:
+        return
+    fresh = [int(row["receive_ns"]) for row in slots.values() if row["fresh"] == "1"]
+    detail = ""
+    if fresh:
+        if min(fresh) < 0:
+            raise ValueError("Fresh sample is missing its receive timestamp.")
+        detail += f" post_send_median_ns={median(fresh):g} post_send_max_ns={max(fresh)}"
+    turnaround = [row["sent_ns"] - row["received_ns"] for row in fixture.values() if row.get("sent_ns") is not None]
+    if turnaround:
+        if min(turnaround) < 0:
+            raise ValueError("Fixture returned a reply before receiving the request.")
+        detail += f" fixture_replies={len(turnaround)} fixture_turnaround_median_ns={median(turnaround):g}"
+    print(f"  replies fresh={len(fresh)}/{len(slots)}{detail}")
+
+
 def describe_recovery(lines, phase, wire, bounds, counters):
     for entry in phase_rows(lines, "RECOVERY", phase):
         index = int(entry["index"])
@@ -317,6 +367,7 @@ def analyze(log):
         width = f"{(bounds[1]-bounds[0]) / 1e6:.3f}ms" if bounds else "unresolved"
         print(f"  {phase} anchors={anchors} offset_width={width} alignment={source if bounds else 'unresolved'}")
         describe_tx_stages(lines, phase, slots)
+        describe_replies(slots, fixture)
         describe_slot(slots, fixture, bounds, counters)
         describe_recovery(lines, phase, phase_wire, bounds, counters)
 

@@ -92,12 +92,13 @@ def build(app, out, clean, cmake_args=(), *, conf="prj.conf"):
     return locore, main
 
 
-def guest_command(images, cpu_count, *, rdrand=False, qemu=QEMU_BINARY, accelerator="tcg"):
+def guest_command(images, cpu_count, *, rdrand=False, qemu=QEMU_BINARY, accelerator="tcg",
+                  whpx_irqchip="off"):
     locore, main = images
     cpu = "qemu64,+x2apic,mmx,mmxext,sse,sse2" + (",+rdrand" if rdrand else "")
     machine = "q35,acpi=off"
     if accelerator == "whpx":
-        machine += ",kernel-irqchip=off"
+        machine += f",kernel-irqchip={whpx_irqchip}"
     elif accelerator == "tcg":
         accelerator = "tcg,thread=single"
     return [
@@ -189,6 +190,8 @@ def main():
                         help="verify three zero-output exchanges before each SOEM timing phase")
     parser.add_argument("--soem-accel", choices=("tcg", "whpx"), default="tcg",
                         help="accelerator for the SOEM guests (default: tcg)")
+    parser.add_argument("--soem-whpx-irqchip", choices=("off", "on"),
+                        help="compare QEMU and WHPX local APIC emulation (WHPX default: off)")
     parser.add_argument("--soem-qemu", type=Path, metavar="EXE",
                         help="Windows QEMU executable for the SOEM guests")
     parser.add_argument("--soem-transport", choices=("tcp", "udp"),
@@ -208,6 +211,8 @@ def main():
                         help="use fail-fast allocation on nonblocking raw packet sends")
     parser.add_argument("--soem-tx-pool-test", action="store_true",
                         help="exhaust transmit buffers and packet objects before the scheduling phases")
+    parser.add_argument("--soem-rx-trace", action="store_true",
+                        help="trace e1000 interrupt, RX worker and delivery to the SOEM socket")
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
@@ -218,6 +223,9 @@ def main():
     custom_qemu = args.soem_qemu is not None
     if (custom_qemu or args.soem_accel != "tcg") and args.target not in ("soem", "soem-timing"):
         parser.error("--soem-accel and --soem-qemu apply to --target soem or soem-timing")
+    if args.soem_whpx_irqchip is not None and (args.target not in ("soem", "soem-timing") or
+                                             args.soem_accel != "whpx"):
+        parser.error("--soem-whpx-irqchip requires --soem-accel whpx with --target soem or soem-timing")
     if args.soem_transport is not None and args.target not in ("soem", "soem-timing"):
         parser.error("--soem-transport applies to --target soem or soem-timing")
     soem_qemu = args.soem_qemu.resolve() if custom_qemu else QEMU_BINARY
@@ -236,6 +244,8 @@ def main():
         parser.error("--soem-tx-clock requires --soem-tx-trace")
     if args.soem_tx_socket and not tx_tsc:
         parser.error("--soem-tx-socket requires --soem-tx-clock tsc")
+    if args.soem_rx_trace and not tx_tsc:
+        parser.error("--soem-rx-trace requires --soem-tx-trace and --soem-tx-clock tsc")
     if args.soem_tx_no_wait and args.target not in ("soem", "soem-timing"):
         parser.error("--soem-tx-no-wait applies to --target soem or soem-timing")
     if args.soem_tx_pool_test and args.target != "soem-timing":
@@ -272,6 +282,9 @@ def main():
         if custom_qemu or args.soem_accel != "tcg":
             version = subprocess.check_output([soem_qemu, "--version"], text=True).splitlines()[0]
             print(f"SOEM accelerator={args.soem_accel} {version} ({soem_qemu})", flush=True)
+        whpx_irqchip = args.soem_whpx_irqchip or "off"
+        if args.soem_accel == "whpx":
+            print(f"SOEM WHPX kernel-irqchip={whpx_irqchip}", flush=True)
         timing = args.target == "soem-timing"
         name = args.target if timing else "soem-zephyr"
         fast = args.soem_period_us == 100
@@ -289,6 +302,8 @@ def main():
             name += "-no-wait"
         if args.soem_tx_pool_test:
             name += "-pool"
+        if args.soem_rx_trace:
+            name += "-rx"
         build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
                       f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
                       f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
@@ -298,9 +313,12 @@ def main():
                       f"-DOPENRT64_SOEM_TX_SOCKET={'ON' if args.soem_tx_socket else 'OFF'}",
                       f"-DOPENRT64_SOEM_TX_NO_WAIT={'ON' if args.soem_tx_no_wait else 'OFF'}",
                       f"-DOPENRT64_SOEM_TX_POOL_TEST={'ON' if args.soem_tx_pool_test else 'OFF'}",
+                      f"-DOPENRT64_SOEM_RX_TRACE={'ON' if args.soem_rx_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
         if fast:
             build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")
+        if args.soem_rx_trace:
+            build_args.extend(("-DCONFIG_NET_PKT_CONTROL_BLOCK=y", "-DCONFIG_NET_PKT_CONTROL_BLOCK_SIZE=40"))
         images = build(ROOT / "rtos" / "soem", LAB / name, args.clean, build_args,
                        conf="../raw_ethernet/prj.conf")
         log_name = f"{name}-load{args.soem_load_workers}" if args.soem_load_workers else name
@@ -308,6 +326,8 @@ def main():
             log_name += f"-{args.soem_accel}"
         elif args.soem_accel == "whpx":
             log_name += "-whpx-sdk"
+        if whpx_irqchip == "on":
+            log_name += "-irqchip-on"
         if args.soem_transport is not None:
             log_name += f"-{args.soem_transport}"
         if args.soem_host_trace:
@@ -317,7 +337,8 @@ def main():
                   f"logical_cpus={max_workers}", flush=True)
         failed = 0
         previous_boot_prime = None
-        command = guest_command(images, "1", rdrand=True, qemu=soem_qemu, accelerator=args.soem_accel)
+        command = guest_command(images, "1", rdrand=True, qemu=soem_qemu, accelerator=args.soem_accel,
+                                whpx_irqchip=whpx_irqchip)
         for index in range(1, args.repeat + 1):
             marker = "OPENRT64 SOEM TIMING CAPTURED" if timing else "OPENRT64 SOEM PASS"
             log = logs / f"{log_name}-{index:02}.log"
@@ -343,7 +364,7 @@ def main():
                     try:
                         for phase in ("nominal", "fault"):
                             describe_tx_stages(lines, phase, slots_for(lines, phase), require_tsc=True,
-                                               require_socket=args.soem_tx_socket)
+                                               require_socket=args.soem_tx_socket, require_rx=args.soem_rx_trace)
                     except (KeyError, ValueError) as error:
                         raise RuntimeError(f"Invalid TSC timing trace for {phase}: {error}") from error
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:

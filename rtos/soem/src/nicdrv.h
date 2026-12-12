@@ -8,6 +8,9 @@
 #if OPENRT64_SOEM_TX_TRACE
 #include "e1000_tx_trace.h"
 #endif
+#if OPENRT64_SOEM_RX_TRACE
+#include "e1000_rx_trace.h"
+#endif
 
 enum {
 	PDO_RX_FRAME_BUDGET = 4,
@@ -33,6 +36,10 @@ struct pdo_nic_timing {
 #if OPENRT64_SOEM_TX_TSC
 	int64_t tsc_send_start;
 	int64_t tsc_send_end;
+#endif
+#if OPENRT64_SOEM_RX_TRACE
+	struct openrt64_rx_stamps rx_stamps;
+	uint64_t rx_read;
 #endif
 };
 

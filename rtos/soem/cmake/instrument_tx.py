@@ -1,4 +1,4 @@
-"""Generate lab variants of the pinned Zephyr transmit sources."""
+"""Generate lab variants of the pinned Zephyr Ethernet sources."""
 # SPDX-License-Identifier: MIT
 
 import argparse
@@ -34,14 +34,47 @@ WITH_ENTRY_MARK = {
     PACKET_BRANCH + COPY: PACKET_BRANCH + '\t\topenrt64_tx_mark(OPENRT64_TX_COPY_START);\n' + COPY,
 }
 
+RX_REPLACEMENTS = {
+    "eth_e1000.c": (
+        ('#include "eth_e1000_priv.h"\n', '#include "eth_e1000_priv.h"\n#include "e1000_rx_trace.h"\n'),
+        ('static struct net_pkt *e1000_rx(struct e1000_dev *dev)\n',
+         'static struct net_pkt *e1000_rx(struct e1000_dev *dev, uint64_t irq_stamp)\n'),
+        ('\tbuf = INT_TO_POINTER((uint32_t)dev->rx[dev->next_rx_desc].addr);\n',
+         '\tconst uint64_t descriptor_stamp = irq_stamp ? openrt64_tx_tsc() : 0;\n'
+         '\tbuf = INT_TO_POINTER((uint32_t)dev->rx[dev->next_rx_desc].addr);\n'),
+        ('\t} else {\n\t\tgoto out;\n\t}\n\nerr:\n',
+         '\t} else {\n\t\topenrt64_rx_record_descriptor(pkt, irq_stamp, descriptor_stamp);\n'
+         '\t\tgoto out;\n\t}\n\nerr:\n'),
+        ('static void e1000_isr(const struct device *ddev)\n{\n',
+         'static void e1000_isr(const struct device *ddev)\n{\n'
+         '\tconst uint64_t irq_stamp = openrt64_rx_irq_stamp();\n'),
+        ('\t\twhile ((pkt = e1000_rx(dev))) {\n',
+         '\t\twhile ((pkt = e1000_rx(dev, irq_stamp))) {\n'
+         '\t\t\topenrt64_rx_mark(pkt, OPENRT64_RX_HANDOFF);\n'),
+    ),
+    "net_core.c": (
+        ('#include "net_private.h"\n', '#include "net_private.h"\n#include "e1000_rx_trace.h"\n'),
+        ('\tnet_rx(net_pkt_iface(pkt), pkt);\n',
+         '\topenrt64_rx_mark(pkt, OPENRT64_RX_WORKER);\n\tnet_rx(net_pkt_iface(pkt), pkt);\n'),
+    ),
+    "sockets_packet.c": (
+        ('#include "sockets_internal.h"\n', '#include "sockets_internal.h"\n#include "e1000_rx_trace.h"\n'),
+        ('\tk_fifo_put(&ctx->recv_q, pkt);\n',
+         '\topenrt64_rx_mark(pkt, OPENRT64_RX_SOCKET_QUEUE);\n\tk_fifo_put(&ctx->recv_q, pkt);\n'),
+        ('\tif (!(flags & ZSOCK_MSG_PEEK)) {\n\t\tnet_pkt_unref(pkt);\n',
+         '\tif (!(flags & ZSOCK_MSG_PEEK)) {\n\t\topenrt64_rx_copy_stamps(pkt, buf);\n'
+         '\t\tnet_pkt_unref(pkt);\n'),
+    ),
+}
+
 
 def replace_once(source, anchor, replacement, filename):
     if source.count(anchor) != 1:
-        raise ValueError(f"Expected one {filename} transmit anchor: {anchor.strip()!r}")
+        raise ValueError(f"Expected one {filename} instrumentation anchor: {anchor.strip()!r}")
     return source.replace(anchor, replacement, 1)
 
 
-def instrument(filename, source, *, socket_trace=False, no_wait=False):
+def instrument(filename, source, *, socket_trace=False, no_wait=False, rx_trace=False):
     if filename == "eth_e1000.c" or socket_trace:
         for anchor, addition in INSERT_AFTER[filename]:
             source = replace_once(source, anchor, WITH_ENTRY_MARK.get(anchor, anchor) + addition, filename)
@@ -54,6 +87,9 @@ def instrument(filename, source, *, socket_trace=False, no_wait=False):
             '\tpkt = context_alloc_pkt(context, family, len, raw_packet_no_wait ? K_NO_WAIT : PKT_WAIT_TIME);\n',
             filename,
         )
+    if rx_trace:
+        for anchor, replacement in RX_REPLACEMENTS[filename]:
+            source = replace_once(source, anchor, replacement, filename)
     return source
 
 
@@ -63,11 +99,12 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--socket-trace", action="store_true")
     parser.add_argument("--no-wait", action="store_true")
+    parser.add_argument("--rx-trace", action="store_true")
     args = parser.parse_args()
     original, output = args.original, args.output
     try:
         source = instrument(original.name, original.read_text(encoding="utf-8"),
-                            socket_trace=args.socket_trace, no_wait=args.no_wait)
+                            socket_trace=args.socket_trace, no_wait=args.no_wait, rx_trace=args.rx_trace)
     except ValueError as error:
         sys.exit(str(error))
     if not output.exists() or output.read_text(encoding="utf-8") != source:

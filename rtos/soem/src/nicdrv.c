@@ -11,6 +11,10 @@
 #pragma GCC diagnostic pop
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/fdtable.h>
+#if OPENRT64_SOEM_RX_TRACE
+#include <zephyr/net/net_pkt.h>
+#include <zephyr/sys/atomic.h>
+#endif
 
 enum { MIN_FRAME_BYTES = 60 };
 
@@ -28,6 +32,50 @@ void openrt64_tx_mark(enum openrt64_tx_point point)
 #else
 		active_tx_trace->tx_cycles[point] = k_cycle_get_64();
 #endif
+	}
+}
+#endif
+
+#if OPENRT64_SOEM_RX_TRACE
+BUILD_ASSERT(CONFIG_NET_PKT_CONTROL_BLOCK_SIZE >= sizeof(struct openrt64_rx_stamps));
+
+static atomic_t rx_trace_enabled;
+/* Only the SOEM thread consumes this AF_PACKET socket in the lab. */
+static struct openrt64_rx_stamps socket_rx_stamps;
+static const void *active_rx_buffer;
+
+void openrt64_rx_trace_enable(bool enabled)
+{
+	atomic_set(&rx_trace_enabled, enabled);
+}
+
+uint64_t openrt64_rx_irq_stamp(void)
+{
+	return atomic_get(&rx_trace_enabled) ? openrt64_tx_tsc() : 0;
+}
+
+void openrt64_rx_record_descriptor(struct net_pkt *pkt, uint64_t irq, uint64_t descriptor)
+{
+	/* The packet allocator clears the control block and AF_PACKET clones it. */
+	const uint64_t stamps[] = { irq, descriptor };
+	memcpy(net_pkt_cb(pkt), stamps, sizeof(stamps));
+}
+
+void openrt64_rx_mark(struct net_pkt *pkt, enum openrt64_rx_point point)
+{
+	uint8_t *stamps = net_pkt_cb(pkt);
+	uint64_t irq;
+	memcpy(&irq, stamps, sizeof(irq));
+	if (irq != 0) {
+		const uint64_t now = openrt64_tx_tsc();
+		memcpy(stamps + point * sizeof(now), &now, sizeof(now));
+	}
+}
+
+void openrt64_rx_copy_stamps(struct net_pkt *pkt, const void *buffer)
+{
+	if (active_rx_buffer && active_rx_buffer == buffer) {
+		memcpy(&socket_rx_stamps, net_pkt_cb(pkt), sizeof(socket_rx_stamps));
 	}
 }
 #endif
@@ -322,8 +370,19 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 				break;
 			}
 		}
+#if OPENRT64_SOEM_RX_TRACE
+		const bool trace_rx = timing && timing->slot_cutoff_us > 0 && atomic_get(&rx_trace_enabled);
+		if (trace_rx) {
+			socket_rx_stamps = (struct openrt64_rx_stamps){ 0 };
+			active_rx_buffer = port->incoming;
+		}
+#endif
 		const ssize_t received = zsock_recv(port->socket, port->incoming,
 						   sizeof(port->incoming), ZSOCK_MSG_DONTWAIT);
+#if OPENRT64_SOEM_RX_TRACE
+		const uint64_t rx_read = trace_rx && received >= 0 ? openrt64_tx_tsc() : 0;
+		active_rx_buffer = NULL;
+#endif
 		if (received < 0 && errno != EAGAIN) {
 			break;
 		}
@@ -341,6 +400,12 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 		if (wkc >= 0) {
 			if (timing) {
 				timing->receive_cycles = received_cycles;
+#if OPENRT64_SOEM_RX_TRACE
+				if (rx_read) {
+					timing->rx_stamps = socket_rx_stamps;
+					timing->rx_read = rx_read;
+				}
+#endif
 			}
 			return wkc;
 		}

@@ -811,6 +811,9 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	k_msleep(10);
 	const struct tx_clock_anchor begin = sample_tx_clock();
 #endif
+#if OPENRT64_SOEM_RX_TRACE
+	openrt64_rx_trace_enable(true);
+#endif
 	const int64_t epoch = k_uptime_ticks() + 2 * PDO_PERIOD_TICKS;
 
 	/* Like the periodic lab, keep the release grid fixed and never replay expired slots. */
@@ -853,6 +856,9 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 				 inject_faults && i == PDO_OVERRUN_SLOT);
 	}
 
+#if OPENRT64_SOEM_RX_TRACE
+	openrt64_rx_trace_enable(false);
+#endif
 #if OPENRT64_SOEM_TX_TSC
 	const struct tx_clock_anchor end = sample_tx_clock();
 #endif
@@ -863,8 +869,8 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	const bool recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US, name);
 
 #if OPENRT64_SOEM_TX_TSC
-	printk("PDO TX_CLOCK %s read_pair_min_ticks=%llu socket_trace=%u\n", name,
-	       (unsigned long long)clock_read_pair, OPENRT64_SOEM_TX_SOCKET);
+	printk("PDO TX_CLOCK %s read_pair_min_ticks=%llu socket_trace=%u rx_trace=%u\n", name,
+	       (unsigned long long)clock_read_pair, OPENRT64_SOEM_TX_SOCKET, OPENRT64_SOEM_RX_TRACE);
 	print_tx_clock_anchor(name, &idle);
 	print_tx_clock_anchor(name, &begin);
 	print_tx_clock_anchor(name, &end);
@@ -920,6 +926,15 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 		       "copy_start_ticks=%lld copy_end_ticks=%lld\n", name, i,
 		       tx_offset(nic, OPENRT64_TX_ALLOC_START), tx_offset(nic, OPENRT64_TX_ALLOC_END),
 		       tx_offset(nic, OPENRT64_TX_COPY_START), tx_offset(nic, OPENRT64_TX_COPY_END));
+#endif
+#if OPENRT64_SOEM_RX_TRACE
+		const uint64_t *rx = nic->rx_stamps.ticks;
+		printk("PDO RX %s slot=%u send_return=%llu irq=%llu descriptor=%llu handoff=%llu "
+		       "worker=%llu queue=%llu read=%llu\n", name, i,
+		       (unsigned long long)(nic->rx_read ? nic->tsc_send_end : 0),
+		       (unsigned long long)rx[OPENRT64_RX_IRQ], (unsigned long long)rx[OPENRT64_RX_DESCRIPTOR],
+		       (unsigned long long)rx[OPENRT64_RX_HANDOFF], (unsigned long long)rx[OPENRT64_RX_WORKER],
+		       (unsigned long long)rx[OPENRT64_RX_SOCKET_QUEUE], (unsigned long long)nic->rx_read);
 #endif
 		fresh += entry->fresh;
 		late += expired;

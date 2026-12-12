@@ -15,11 +15,15 @@ The default run includes the stock sample, 1 ms and 100 µs guests, control and 
 
 Add `--soem-host-trace` to a SOEM timing run to collect Windows thread-cycle samples and loopback packet timestamps in separate JSON files. Use `tools/qemu/correlate_pdo.py` with the matching `-host` serial logs to compare the clocks and summarize stalls. [Host trace and analysis](COMPONENT_LAB.md#correlating-guest-stalls-with-windows-thread-progress)
 
+With `--soem-accel whpx`, select `--soem-whpx-irqchip on` to require Hyper-V local APIC emulation for a SOEM boot. The default `off` selects QEMU's local APIC emulation. Both modes share the guest build, and `on` adds `-irqchip-on` to the capture names. Use the reply summary from `correlate_pdo.py` to compare guest send-return-to-fresh-reply times and, with host traces, fixture request-to-reply times. [WHPX interrupt controller comparison](COMPONENT_LAB.md#whpx-interrupt-controller-comparison)
+
 Use `--soem-transport tcp` or `--soem-transport udp` with `--target soem` or `--target soem-timing` to compare the host loopback links while keeping the emulated e1000 and guest image the same. Explicit selections add `-tcp` or `-udp` to the capture name. The default remains TCP with its original capture names. [Loopback comparison](COMPONENT_LAB.md#tcp-and-udp-loopback-comparison)
 
 Add `--soem-tx-trace` to `--target soem-timing` to measure the guest's e1000 transmit path. The separate `-tx` build adds guest clock reads and writes a `PDO TX` record for each slot. Use `tools/qemu/correlate_pdo.py` to audit and summarize these records. Run without this option for timing comparisons without the extra guest probes. [Guest transmit stages](COMPONENT_LAB.md#guest-e1000-transmit-stages)
 
 Pair `--soem-tx-trace` with `--soem-tx-clock tsc` to use the x86 timestamp counter for the transmit probes. The `-tx-tsc` build keeps HPET for the release grid and deadlines. The runner checks each phase's calibration and verifies that the inner TSC call can fit inside the outer HPET send interval. [TSC transmit probes](COMPONENT_LAB.md#lower-overhead-tsc-transmit-probes)
+
+Add `--soem-rx-trace` to the TSC timing build to follow accepted e1000 replies from the receive interrupt to SOEM's AF_PACKET socket read. The `-rx` build uses Zephyr's packet control block to carry timestamps through the socket clone. The runner audits each packet's timestamps with the phase's existing TSC calibration. [Guest receive stages](COMPONENT_LAB.md#guest-e1000-receive-stages)
 
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 

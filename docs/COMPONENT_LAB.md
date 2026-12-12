@@ -560,6 +560,69 @@ The 100 µs comparison ran without artificial exhaustion. In the first nominal s
 
 The audit checked 2,048 slots across the 16 WHPX boots. One separate TCG fail-fast boot passed both exhaustion probes with send times of 142.5 µs for the buffer pool and 20.8 µs for the packet pool. Two WHPX fail-fast functional boots and the default raw Ethernet regression passed. The fixture rejected an unexpected frame during exhaustion, a nonzero recovery output and a changed boot session in separate checks. Serial logs and audits are under `logs/soem-tx-pool`.
 
+#### WHPX interrupt controller comparison
+
+The SOEM launcher can require Hyper-V local APIC emulation with `--soem-whpx-irqchip on`. The default `off` uses QEMU's local APIC emulation. Both modes run the same Zephyr image and the same e1000 device model. The pinned WHPX backend rejects a required kernel irqchip if the local APIC API is unavailable, and it can enable nested virtualization when the host advertises it in this mode. [QEMU WHPX backend at e470268ff4](https://github.com/qemu/qemu/blob/e470268ff4/target/i386/whpx/whpx-all.c#L2934-L2993)
+
+The comparison uses QEMU 11.1.0 on Windows, one vCPU, UDP loopback, busy-wait release, fail-fast transmit allocation, calibrated TSC probes and no added load. The runs alternate which mode boots first. Separate host-traced runs measure the fixture's request-read-to-reply-send-return time in Windows and audit the guest clock alignment. The guest's send-return-to-fresh-reply interval includes host-side work that occurs after the send returns, the emulated device and guest processing.
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+$common = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whpx', '--soem-transport', 'udp')
+$probe = @('--soem-tx-no-wait', '--soem-tx-trace', '--soem-tx-clock', 'tsc')
+$mode = 'off'
+& $py .\tools\qemu\run.py @common @probe --soem-whpx-irqchip $mode --soem-period-us 100
+& $py .\tools\qemu\run.py @common @probe --soem-whpx-irqchip $mode
+& $py .\tools\qemu\run.py @common @probe --soem-whpx-irqchip $mode --soem-host-trace
+```
+
+Repeat each profile with `$mode = 'on'`, then reverse the order for the next pair. Archive the serial log and any JSON sidecars after each pair before repeating. Run `correlate_pdo.py` on the serial logs to check the slot grid and TSC calibration and summarize replies.
+
+On 5 December 2026, the 100 µs comparison ran five pairs. Each mode delivered 0/320 fresh nominal samples and passed the fixture's zero-output recovery checks. Median first-slot send time was 63.7 µs with `off` and 53.1 µs with `on`. The corresponding median TSC intervals across the e1000 transmit tail register write were 50.2 and 43.0 µs. Each median covers five first-slot sends. The interval can include emulator service time and scheduling delays.
+
+Three 1 ms pairs ran without the host sampler. Both modes delivered all 192 fresh nominal samples. With `on`, all three boots met the jitter limit below 10 µs. With `off`, one of three met it. Maximum nominal release errors across these runs were 9.5 µs with `on` and 18.1 µs with `off`. The sample is limited to an unloaded host, and the source of the jitter difference needs further measurement.
+
+| 1 ms nominal measure | QEMU local APIC (`off`) | Hyper-V local APIC (`on`) |
+| --- | ---: | ---: |
+| Median time across e1000 transmit tail register write | 23.7 µs | 22.2 µs |
+| Median time from send return to fresh reply | 329.7 µs | 310.1 µs |
+
+Three additional 1 ms pairs ran with the host sampler. Each mode again delivered 192/192 fresh nominal samples. Two `off` boots and zero `on` boots met the jitter limit. Fixture turnaround medians were 42.5 µs with `off` and 41.0 µs with `on`. The guest's corresponding post-send medians were 304.8 and 292.7 µs. Each nominal phase had 64 alignment anchors with offset intervals 207–231 µs wide. These intervals cannot resolve where the difference between the guest medians arose. The jitter results changed between the two measurement setups.
+
+All 22 timing boots passed the fixture's recovery checks and captured both phases. The analyzer audited 2,816 slots and 44 TSC calibrations. QEMU emitted `Ignoring request for interrupt vector 0` on all 11 `on` timing boots. Two separate functional boots per mode passed, and each second boot rejected a cached sample from the first. The default raw Ethernet regression passed. All captures used the emulated link, and physical timing still needs qualification. Logs and the audit are under `logs/soem-whpx-irqchip`.
+
+#### Guest e1000 receive stages
+
+The `--soem-rx-trace` build uses the calibrated TSC to record when e1000 entered the receive interrupt, saw a completed descriptor, and handed the packet to Zephyr. It then records when the RX worker processes the packet, when the AF_PACKET callback adds the clone to the socket FIFO, and when SOEM's socket read returns. Zephyr copies the packet control block to the clone, so the timestamps follow the frame SOEM actually reads. The socket hook copies the timestamps before releasing that clone. A rejected packet's timestamps are discarded with it. HPET still governs release, send admission, and reply acceptance.
+
+The runner uses build-local copies of the e1000 driver, the network core, and the packet socket source. The probes run during the measured phases on the single-vCPU guest. The audit requires a complete ordered trace for every layer-matched reply, including wrong-working-counter replies. It requires empty rows for slots with no match. The per-stage medians use fresh samples, and any interrupt observed before send return contributes a signed interval. A reply the guest cannot match before cutoff has no per-packet breakdown in this capture.
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+$common = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whpx', '--soem-transport', 'udp')
+$probes = @('--soem-tx-no-wait', '--soem-tx-trace', '--soem-tx-clock', 'tsc', '--soem-rx-trace')
+& $py .\tools\qemu\run.py @common @probes --soem-whpx-irqchip off --repeat 3
+& $py .\tools\qemu\run.py @common @probes --soem-whpx-irqchip on --repeat 3
+& $py .\tools\qemu\run.py @common @probes --soem-whpx-irqchip off --soem-period-us 100 --repeat 3
+& $py .\tools\qemu\run.py @common @probes --soem-whpx-irqchip on --soem-period-us 100 --repeat 3
+```
+
+On 12 December 2026, each WHPX mode delivered 192/192 fresh nominal samples at 1 ms on QEMU 11.1.0 over UDP loopback. Two of three boots with Hyper-V local APIC emulation met the nominal jitter target. The three boots with QEMU local APIC emulation exceeded it. Across both modes, the fault phases recorded 264 layer-matched replies, including 12 with a wrong working counter. The latter stayed out of the fresh-sample medians.
+
+| 1 ms nominal receive interval, median | QEMU local APIC | Hyper-V local APIC |
+| --- | ---: | ---: |
+| Send return to guest interrupt entry | 119.2 µs | 100.5 µs |
+| Interrupt entry to completed descriptor observed | 11.0 µs | 9.2 µs |
+| Descriptor observed to driver handoff | 12.4 µs | 9.9 µs |
+| Handoff to receive worker processing | 39.0 µs | 24.3 µs |
+| Receive worker to socket FIFO | 56.7 µs | 41.7 µs |
+| Socket FIFO to SOEM socket read return | 87.7 µs | 78.8 µs |
+| Send return to SOEM socket read return | 345.5 µs | 283.5 µs |
+
+The total is a per-packet median. The interval before guest interrupt entry can include fixture turnaround, QEMU device processing, and host scheduling. The interval after socket queueing includes socket wait and read overhead and can also include scheduling delays. These measurements identify where the guest saw the delay. Host, network device and scheduler timestamps are needed to split those intervals further.
+
+The six 100 µs boots recorded no matching replies in either phase. Each mode delivered 0/192 fresh nominal samples. Across both periods, all 12 WHPX boots passed safe-output recovery and the analyzer checked 1,536 slots and 24 TSC calibrations. A separate 1 ms TCG boot delivered 64/64 nominal samples and missed the jitter target. Two uninstrumented SOEM functional boots and the default raw Ethernet regression passed. Captures and audits are under `logs/soem-e1000-receive`.
+
 #### Timing stages under Windows CPU load
 
 ```powershell
