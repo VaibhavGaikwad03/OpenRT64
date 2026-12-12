@@ -27,6 +27,48 @@ Add `--soem-rx-trace` to the TSC timing build to follow accepted e1000 replies f
 
 Add `--soem-wire-trace` to the RX build to capture QEMU loopback frames and guest RX descriptor observations, including replies received after the slot cutoff. Each `-wire` serial log has a `.pcap` capture and a `.fixture.json` sidecar. The runner audits the three files together. Keep their basenames the same when archiving them. [Late reply results](COMPONENT_LAB.md#late-pdo-replies-at-the-guest-descriptor)
 
+### Build QEMU with the e1000 model trace
+
+Use a separate [MSYS2 UCRT64 build environment](https://www.qemu.org/docs/master/devel/build-environment.html#windows) for the patched QEMU. In that shell, set `checkout` to the OpenRT64 path as seen by MSYS2. The lab used a portable MSYS2 installation inside the lab directory.
+
+```sh
+checkout='/c/Users/Vaibhav Gaikwad/Desktop/ProjectsUsingAI/OpenRT64'
+lab=/d/OpenRT64-QEMU-Lab/qemu-e1000-trace
+pacman -S --needed make bison flex diffutils git \
+    mingw-w64-ucrt-x86_64-{gcc,glib2,pixman,pkgconf,ninja,python,python-pip,meson}
+mkdir -p "$lab"
+cd "$lab"
+git init source
+git -C source -c core.autocrlf=false fetch --depth=1 https://github.com/qemu/qemu.git e470268ff446ec56728215a987ed166d5ed8fb64
+git -C source -c core.autocrlf=false checkout --detach FETCH_HEAD
+git -C source apply --unidiff-zero "$checkout/tools/qemu/e1000-model-trace.patch"
+# Omit the install-tree symlinks for the local build and copy the firmware below.
+sed -i '/^meson.add_postconf_script(find_program.*symlink-install-tree.py/d' source/meson.build
+mkdir -p build-headless
+cd build-headless
+../source/configure --target-list=x86_64-softmmu --without-default-features \
+    --enable-whpx --enable-tcg --enable-pixman --disable-docs --disable-fdt \
+    --disable-werror --python=/ucrt64/bin/python.exe
+ninja qemu-system-x86_64.exe
+mkdir -p share
+cp -r ../source/pc-bios/. share/
+```
+
+Run from the OpenRT64 root in PowerShell. Point the first `PATH` entry to the UCRT64 directory that built QEMU so it can load its runtime DLLs.
+
+```powershell
+$env:OPENRT64_LAB_DIR = 'D:/OpenRT64-QEMU-Lab'
+$qemuLab = "$env:OPENRT64_LAB_DIR/qemu-e1000-trace"
+$env:PATH = "$qemuLab/msys64/ucrt64/bin;$env:PATH"
+$py = "$env:OPENRT64_LAB_DIR/venv/Scripts/python.exe"
+$qemu = "$qemuLab/build-headless/qemu-system-x86_64.exe"
+& $py .\tools\qemu\run.py --target soem-timing --soem-qemu $qemu --soem-accel whpx `
+    --soem-transport udp --soem-period-us 100 --soem-tx-no-wait --soem-tx-trace `
+    --soem-tx-clock tsc --soem-rx-trace --soem-wire-trace --soem-model-trace
+```
+
+The `-model` serial log has a fourth sidecar, `.e1000.log`. Keep all four files for offline analysis with `tools/qemu/correlate_pdo.py`. The capture uses Windows QPC for device model timestamps and checks them against the loopback fixture and guest descriptor observations. The trace patch targets the pinned QEMU source and retains the upstream e1000 file's LGPL terms.
+
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 
 Use `--soem-tx-no-wait` to try fail-fast allocation for nonblocking raw packet sends. Add `--soem-tx-pool-test` to a timing run to exercise full transmit buffer and packet pools before the measured phases. Run the pool test with and without the fail-fast option to compare the allocation policies. [Transmit pool exhaustion](COMPONENT_LAB.md#transmit-pool-exhaustion)

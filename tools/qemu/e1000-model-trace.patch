@@ -1,0 +1,107 @@
+diff --git a/hw/net/e1000.c b/hw/net/e1000.c
+index 202ad40..fc5cb9d 100644
+--- a/hw/net/e1000.c
++++ b/hw/net/e1000.c
+@@ -40,0 +41 @@
++#include "qemu/timer.h"
+@@ -128,0 +130,5 @@ struct E1000State_st {
++    /* Trace-only receive IDs awaiting an RX interrupt edge. */
++    uint64_t rx_trace_id;
++    uint64_t rx_trace_first;
++    uint64_t rx_trace_last;
++
+@@ -278,0 +285,4 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
++    if (!(val & E1000_ICR_RXT0)) {
++        s->rx_trace_first = 0;
++        s->rx_trace_last = 0;
++    }
+@@ -334,0 +345,3 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
++    bool trace_edge = !s->mit_irq_level && (pending_ints & E1000_ICR_RXT0)
++        && s->rx_trace_first
++        && trace_event_get_state_backends(TRACE_E1000_OPENRT64_IRQ);
+@@ -336 +349,12 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
+-    pci_set_irq(d, s->mit_irq_level);
++    if (trace_edge) {
++        uint64_t first = s->rx_trace_first;
++        uint64_t last = s->rx_trace_last;
++        int64_t asserted = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++
++        s->rx_trace_first = 0;
++        s->rx_trace_last = 0;
++        pci_set_irq(d, s->mit_irq_level);
++        trace_e1000_openrt64_irq(first, last, pending_ints, asserted);
++    } else {
++        pci_set_irq(d, s->mit_irq_level);
++    }
+@@ -384,0 +409,2 @@ static void e1000_reset_hold(Object *obj, ResetType type)
++    d->rx_trace_first = 0;
++    d->rx_trace_last = 0;
+@@ -871,0 +898,20 @@ e1000_receiver_overrun(E1000State *s, size_t size)
++/* Fingerprint short untagged EtherCAT frames from the loopback fixture. */
++static bool
++e1000_trace_ethercat(const struct iovec *iov, int iovcnt, size_t size,
++                    uint64_t *fingerprint)
++{
++    uint8_t frame[128];
++    uint64_t hash = UINT64_C(14695981039346656037);
++
++    if (size < ETH_HLEN || size > sizeof(frame) ||
++        iov_to_buf(iov, iovcnt, 0, frame, size) != size ||
++        lduw_be_p(frame + 12) != 0x88a4) {
++        return false;
++    }
++    for (size_t i = 0; i < size; i++) {
++        hash = (hash ^ frame[i]) * UINT64_C(1099511628211);
++    }
++    *fingerprint = hash;
++    return true;
++}
++
+@@ -890,0 +937,11 @@ e1000_receive_iov(NetClientState *nc, const struct iovec *iov, int iovcnt)
++    uint64_t fingerprint = 0;
++    int64_t ingress = 0;
++    int64_t dd_start = 0;
++    int64_t writeback = 0;
++
++    if (trace_event_get_state_backends(TRACE_E1000_OPENRT64_RX)) {
++        ingress = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        if (!e1000_trace_ethercat(iov, iovcnt, size, &fingerprint)) {
++            ingress = 0;
++        }
++    }
+@@ -983,2 +1040,10 @@ e1000_receive_iov(NetClientState *nc, const struct iovec *iov, int iovcnt)
+-        pci_dma_write(d, base + offsetof(struct e1000_rx_desc, status),
+-                      &desc.status, sizeof(desc.status));
++        if (ingress && desc_offset == total_size) {
++            dd_start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        }
++        MemTxResult dd_result =
++            pci_dma_write(d, base + offsetof(struct e1000_rx_desc, status),
++                          &desc.status, sizeof(desc.status));
++
++        if (dd_start && dd_result == MEMTX_OK) {
++            writeback = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        }
+@@ -1007 +1072,3 @@ e1000_receive_iov(NetClientState *nc, const struct iovec *iov, int iovcnt)
+-    set_ics(s, 0, n);
++    if (writeback) {
++        uint64_t id = ++s->rx_trace_id;
++        bool high = s->mit_irq_level;
+@@ -1008,0 +1076,10 @@ e1000_receive_iov(NetClientState *nc, const struct iovec *iov, int iovcnt)
++        if (!s->rx_trace_first) {
++            s->rx_trace_first = id;
++        }
++        s->rx_trace_last = id;
++        set_ics(s, 0, n);
++        trace_e1000_openrt64_rx(id, fingerprint, size, ingress, dd_start,
++                               writeback, high);
++    } else {
++        set_ics(s, 0, n);
++    }
+diff --git a/hw/net/trace-events b/hw/net/trace-events
+index 001a20b..1cfece4 100644
+--- a/hw/net/trace-events
++++ b/hw/net/trace-events
+@@ -98,0 +99,2 @@ e1000_receiver_overrun(size_t s, uint32_t rdh, uint32_t rdt) "Receiver overrun:
++e1000_openrt64_rx(uint64_t id, uint64_t fingerprint, size_t size, int64_t ingress, int64_t dd_start, int64_t writeback, bool high) "id=%" PRIu64 " fingerprint=%016" PRIx64 " size=%zu ingress=%" PRId64 " dd_start=%" PRId64 " writeback=%" PRId64 " high=%d"
++e1000_openrt64_irq(uint64_t first, uint64_t last, uint32_t cause, int64_t asserted) "first=%" PRIu64 " last=%" PRIu64 " cause=0x%x asserted=%" PRId64

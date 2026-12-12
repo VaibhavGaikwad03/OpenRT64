@@ -644,6 +644,29 @@ The two 1 ms control boots recorded 85 fixture replies in both QEMU and guest de
 
 The packet dump adds file I/O, and the driver probe adds work in the ISR. Both can affect the measured timing. These results establish when the guest observed a completed descriptor under instrumentation. The QEMU backend capture does not measure emulated descriptor writeback or interrupt assertion. A separate 100 µs boot passed the integrated audit and recorded three more late replies. Two functional SOEM boots and the default raw Ethernet regression passed. Captures and the audit are under `logs/soem-wire-trace`.
 
+#### QEMU e1000 writeback and interrupt assertion
+
+The Windows lab built a headless QEMU 11.1.0 from the same pinned revision as the previous WHPX runs. The optional model trace uses Windows QPC at entry to the e1000 receive function, before and after the successful descriptor-done status write, and just before QEMU raises the RX interrupt pin through `pci_set_irq`. The RX interrupt record identifies the range of pending traced receives, which can share one edge. The audit also reports receives for which the pin was already high or no RX edge was recorded. [Build and capture commands](QEMU_LAB.md#build-qemu-with-the-e1000-model-trace) · [Pinned e1000 source](https://github.com/qemu/qemu/blob/e470268ff446ec56728215a987ed166d5ed8fb64/hw/net/e1000.c)
+
+Exact PCAP bytes establish which fixture replies reached QEMU's backend. The model trace uses the frame length and a 64-bit fingerprint to join model events to those replies. To compare host and guest clocks, the audit bounds their offset in each phase using two causal relationships. The guest enters the send path before the fixture receives the request. The model begins writing the descriptor-done bit before the guest can observe that bit. The phase calculation assumes a common clock rate over its sample window. The audit reports ambiguous cutoff comparisons and signed interrupt-to-observation bounds. A shared or previously asserted interrupt can service multiple descriptors, so the pin timestamp alone does not identify the entry time of the guest ISR.
+
+On 12 December 2026, the audit checked 1,536 slots over 12 instrumented WHPX boots. These runs used one vCPU, a local UDP fixture and no added CPU load. All boots completed safe-output recovery.
+
+| Period | WHPX kernel irqchip | Boots | Fixture replies | e1000 ingress after cutoff | Writeback after cutoff | Guest descriptor observation after cutoff | Socket matches |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 µs | Off | 4 | 13 | 11 | 11 | 13 | 0 |
+| 100 µs | On | 4 | 15 | 13 | 14 | 15 | 0 |
+| 1 ms | Off | 2 | 199 | 0 | 0 | 1 | 198 |
+| 1 ms | On | 2 | 146 | 0 | 0 | 0 | 144 |
+
+At 100 µs, the e1000 model received 24 of 28 replies after the 80 µs cutoff. It began descriptor writeback after cutoff for 25 replies. The other four ingress comparisons and three writeback comparisons were uncertain. From model ingress through descriptor completion, the same-clock measurement took 0.3–13.7 µs. The fixture's send-start-to-model-ingress interval was 26.1–137.5 µs. Eighteen replies could be associated with an RX pin assertion 0.4–43.4 µs after writeback. The pin was already high for the other ten. The 89.6–195.3 µs phase clock bounds leave the difference between pin assertion and guest observation unresolved at that scale.
+
+The four 1 ms boots recorded 256/256 fresh nominal slots. The fixture intentionally withheld four fault-phase replies. Of 345 emitted replies, two reached the guest descriptor before cutoff without a socket match and one reached it after cutoff. The e1000 model completed 344 writes before cutoff. The remaining writeback comparison was uncertain.
+
+The trace includes clock reads, frame fingerprinting and file output and can affect timing. With the model events disabled in the same QEMU build, four 100 µs boots delivered zero fresh nominal samples and two 1 ms boots delivered 128/128. Two SOEM functional boots and the default raw Ethernet regression passed. The standalone audit accepted all 19 new timing captures, including the initial smoke run and trace-disabled controls, and the ten prior wire captures. The new logs and audits are under `logs/soem-e1000-model`.
+
+Time from the guest's transmit register write to QEMU's request delivery to the fixture remains to be measured. Physical interrupt routing and timing remain open.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

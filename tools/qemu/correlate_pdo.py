@@ -3,9 +3,11 @@
 
 import argparse
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from itertools import groupby, pairwise
 import json
 from pathlib import Path
+import re
 from statistics import median
 import struct
 
@@ -15,6 +17,126 @@ from ethercat_slave import ALSTAT, Datagram, FPRD, LRW, PDO_BYTES, PDO_CHANNEL, 
 # The pinned QEMU HPET ticks every 10 ns.
 HPET_TICK_NS = 10
 NS_PER_SECOND = 1_000_000_000
+QPC_ROUNDING_NS = 100
+E1000_ICR_RXT0 = 1 << 7
+
+
+@dataclass(frozen=True)
+class ModelReceive:
+    ingress: int
+    dd_start: int
+    writeback: int
+    high: bool
+    asserted: int | None
+
+
+@dataclass(frozen=True)
+class ModelSample:
+    offset_upper: int
+    fixture_send: int
+    cutoff: int
+    receive: ModelReceive
+    observation: tuple[int, int] | None
+
+
+def frame_fingerprint(frame):
+    value = 14695981039346656037
+    for byte in frame:
+        value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    return value
+
+
+def model_receives(path):
+    """Read receive writebacks and RX pin edges from a single e1000 model."""
+    with path.open("rb") as fp:
+        raw = fp.read(1024 * 1024 + 1)
+    if not raw or len(raw) > 1024 * 1024 or not raw.endswith(b"\n"):
+        raise ValueError("Missing, oversized or truncated e1000 model trace.")
+    frames, edges = {}, {}
+    for line in raw.decode("ascii").splitlines():
+        rx = re.fullmatch(
+            r"e1000_openrt64_rx id=(\d+) fingerprint=([0-9a-f]{16}) size=(\d+) "
+            r"ingress=(\d+) dd_start=(\d+) writeback=(\d+) high=([01])", line)
+        if rx:
+            ident, fingerprint, size, ingress, dd_start, writeback, high = rx.groups()
+            ident, size, ingress, dd_start, writeback = map(int, (ident, size, ingress, dd_start, writeback))
+            if ident != len(frames) + 1 or not (14 <= size <= 128 and 0 < ingress <= dd_start <= writeback):
+                raise ValueError("Invalid e1000 model receive record.")
+            frames[ident] = ((size, int(fingerprint, 16)), ingress, dd_start, writeback, high == "1")
+            continue
+        edge = re.fullmatch(
+            r"e1000_openrt64_irq first=(\d+) last=(\d+) cause=0x([0-9a-f]+) asserted=(\d+)", line)
+        if not edge:
+            raise ValueError("Unrecognized e1000 model trace record.")
+        first, last, asserted = map(int, (edge[1], edge[2], edge[4]))
+        if not (0 < first <= last <= len(frames) + 1 and asserted > 0 and int(edge[3], 16) & E1000_ICR_RXT0):
+            raise ValueError("Invalid e1000 RX interrupt edge.")
+        for ident in range(first, last + 1):
+            if ident in edges:
+                raise ValueError("A receive completion belongs to multiple interrupt edges.")
+            edges[ident] = asserted
+    if not frames or edges.keys() - frames.keys():
+        raise ValueError("Missing e1000 receive completions.")
+    captures = defaultdict(list)
+    for ident, (key, ingress, dd_start, writeback, high) in frames.items():
+        asserted = edges.get(ident)
+        if asserted is not None and asserted < writeback:
+            raise ValueError("e1000 RX pin asserted before its associated writeback.")
+        captures[key].append(ModelReceive(ingress, dd_start, writeback, high, asserted))
+    return captures
+
+
+def describe_model_phase(phase, samples):
+    # Bounds use the earliest possible guest send and latest descriptor
+    # observation. The DD write can become visible before its host call returns.
+    upper = min((sample.offset_upper for sample in samples), default=None)
+    lower = max((sample.receive.dd_start - sample.observation[1] - QPC_ROUNDING_NS
+                 for sample in samples if sample.observation is not None), default=None)
+    aligned = lower is not None and upper is not None and lower <= upper
+    report = Counter()
+    stage_data = {}
+    edges = []
+    observed_delays = []
+    edge_to_observation = []
+    for index, sample in enumerate(samples):
+        model = sample.receive
+        stage_data[index] = [max(0, model.ingress - sample.fixture_send), model.writeback - model.ingress]
+        if model.asserted is not None:
+            edges.append(model.asserted - model.writeback)
+        elif model.high:
+            report["already_high"] += 1
+        else:
+            report["no_rx_edge"] += 1
+        if aligned:
+            for stage, first, last in (("ingress", model.ingress, model.ingress),
+                                       ("dd", model.dd_start, model.writeback)):
+                if first >= sample.cutoff + upper:
+                    report[f"{stage}_after"] += 1
+                elif last < sample.cutoff + lower:
+                    report[f"{stage}_before"] += 1
+                else:
+                    report[f"{stage}_uncertain"] += 1
+            if sample.observation is not None:
+                observed = sample.observation
+                observed_delays.append((max(0, observed[0] + lower - model.writeback),
+                                        observed[1] + upper - model.dd_start))
+                if model.asserted is not None:
+                    edge_to_observation.append((observed[0] + lower - model.asserted,
+                                                observed[1] + upper - model.asserted))
+    width = str(upper - lower) if aligned else "unresolved"
+    fields = ("already_high", "no_rx_edge", "ingress_before", "ingress_after", "ingress_uncertain",
+              "dd_before", "dd_after", "dd_uncertain")
+    print(f"  model {phase} replies={len(samples)} with_rx_edge={len(edges)} offset_width_ns={width} " +
+          " ".join(f"{field}={report[field]}" for field in fields))
+    print_stage_durations(("fixture_send_to_ingress", "ingress_to_dd_complete"), stage_data)
+    if edges:
+        print(f"    dd_complete_to_rx_edge_ns median={median(edges):g} range={min(edges)}..{max(edges)}")
+    if observed_delays:
+        print(f"    dd_to_guest_observation_ns={min(lo for lo, _ in observed_delays)}.."
+              f"{max(hi for _, hi in observed_delays)}")
+    if edge_to_observation:
+        print(f"    rx_edge_to_guest_observation_ns={min(lo for lo, _ in edge_to_observation)}.."
+              f"{max(hi for _, hi in edge_to_observation)}")
 
 
 def phase_rows(lines, prefix, phase):
@@ -140,7 +262,7 @@ def descriptor_hpet_bounds(tick, anchors, frequency):
     return lower, upper
 
 
-def describe_wire_phase(lines, phase, fixture, frames):
+def describe_wire_phase(lines, phase, fixture, frames, model=None):
     counts, = phase_rows(lines, "WIRE_COUNT", phase)
     records = phase_rows(lines, "WIRE", phase)
     if counts["overflow"] != "0" or int(counts["count"]) != len(records):
@@ -161,6 +283,7 @@ def describe_wire_phase(lines, phase, fixture, frames):
     report = Counter()
     seen_slots = set()
     late_bounds = []
+    model_samples = []
     first_output = 0x80 if phase == "fault" else 0x20
     for row in fixture:
         slot = row["slot"]
@@ -199,13 +322,29 @@ def describe_wire_phase(lines, phase, fixture, frames):
             raise ValueError(f"Invalid receive evidence for {phase} slot {slot}.")
         if frames[reply]:
             report["qemu_rx"] += 1
+        cutoff = int(slots[slot]["release_cycles"]) * HPET_TICK_NS + cutoff_offset
+        descriptor = (descriptor_hpet_bounds(min(int(s["descriptor"]) for s in stamps), anchors, frequency)
+                      if stamps else None)
+        if model is not None:
+            completions = model.get((len(reply), frame_fingerprint(reply)), [])
+            if not len(stamps) <= len(completions) <= frames[reply]:
+                raise ValueError(f"e1000 writeback count disagrees with capture for {phase} slot {slot}.")
+            if completions:
+                first = completions[0]
+                received, send_start, sent = (row[key] for key in ("received_ns", "send_ns", "sent_ns"))
+                if not 0 < received <= send_start <= sent or first.ingress < send_start - QPC_ROUNDING_NS:
+                    raise ValueError(f"Invalid host QPC ordering for {phase} slot {slot}.")
+                guest = slots[slot]
+                guest_send = (int(guest["release_cycles"]) * HPET_TICK_NS +
+                              int(guest["start_error_ns"]) + int(guest["prepare_ns"]))
+                model_samples.append(ModelSample(received - guest_send + QPC_ROUNDING_NS, send_start, cutoff,
+                                                 first, descriptor))
         if not stamps:
             continue
         report["guest_descriptor"] += 1
         report["extra_descriptors"] += len(stamps) - 1
         report["matched"] += matched
-        cutoff = int(slots[slot]["release_cycles"]) * HPET_TICK_NS + cutoff_offset
-        lower, upper = descriptor_hpet_bounds(min(int(s["descriptor"]) for s in stamps), anchors, frequency)
+        lower, upper = descriptor
         if lower >= cutoff:
             if matched:
                 raise ValueError(f"Accepted {phase} slot {slot} before its first descriptor was observed.")
@@ -223,19 +362,26 @@ def describe_wire_phase(lines, phase, fixture, frames):
     print(f"  wire {phase} " + " ".join(f"{field}={report[field]}" for field in fields))
     if late_bounds:
         print(f"    descriptor_late_ns={min(lo for lo, _ in late_bounds)}..{max(hi for _, hi in late_bounds)}")
+    if model is not None:
+        describe_model_phase(phase, model_samples)
+    return model_samples
 
 
-def audit_wire(log, lines, *, required=False):
+def audit_wire(log, lines, *, required=False, require_model=False):
     capture = log.with_suffix(".pcap")
-    if not (required or capture.exists() or any(line.startswith("PDO WIRE_COUNT ") for line in lines)):
+    model_path = log.with_suffix(".e1000.log")
+    use_model = require_model or model_path.exists()
+    if not (required or use_model or capture.exists() or any(line.startswith("PDO WIRE_COUNT ") for line in lines)):
         return
     frames = pcap_frames(capture)
     fixture = read_sidecar(log, ".fixture.json", None)
     if fixture is None:
         raise ValueError("Missing fixture sidecar for the QEMU capture.")
-    for phase in ("nominal", "fault"):
-        describe_wire_phase(lines, phase, [row for row in fixture if row["phase"] == phase and row["slot"] is not None],
-                            frames)
+    model = model_receives(model_path) if use_model else None
+    return {phase: describe_wire_phase(lines, phase,
+                                       [row for row in fixture if row["phase"] == phase and row["slot"] is not None],
+                                       frames, model)
+            for phase in ("nominal", "fault")}
 
 
 def checked_tx_marks(marks, boundary, label):
