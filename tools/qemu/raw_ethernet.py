@@ -92,7 +92,7 @@ def next_transaction(peer, previous, used_indices, retry_reply=None):
 
 
 def exchange_soem(peer, *, timing=False, warmup=False, pool_test=False, fixture_log=None, previous_boot_prime=None,
-                  wire_trace=False):
+                  wire_trace=False, fixture_wait=False, pcap_enabled=True):
     first = receive_request(peer)
     used_indices = {first[17]}
     reply = status_reply(first, 2, 1)
@@ -116,9 +116,11 @@ def exchange_soem(peer, *, timing=False, warmup=False, pool_test=False, fixture_
             if pool_test:
                 previous = exchange_tx_pool_probe(peer, slave, previous)
             previous = exchange_pdo_timing(peer, slave, previous, fixture_trace,
-                                           inject_faults=False, warmup=warmup, wire_trace=wire_trace)
+                                           inject_faults=False, warmup=warmup, wire_trace=wire_trace,
+                                           fixture_wait=fixture_wait)
             previous = exchange_pdo_timing(peer, slave, previous, fixture_trace,
-                                           inject_faults=True, warmup=warmup, wire_trace=wire_trace)
+                                           inject_faults=True, warmup=warmup, wire_trace=wire_trace,
+                                           fixture_wait=fixture_wait)
         else:
             previous = exchange_pdo_reuse_holdoff(peer, slave, previous)
             previous = exchange_pdo_socket_reopen(peer, slave, previous)
@@ -131,7 +133,10 @@ def exchange_soem(peer, *, timing=False, warmup=False, pool_test=False, fixture_
         expect_empty_scan(peer, previous)
     finally:
         if fixture_log is not None:
-            fixture_log.write_text(json.dumps(fixture_trace), encoding="utf-8")
+            capture = fixture_trace
+            if fixture_wait or not pcap_enabled:
+                capture = {"pcap": pcap_enabled, "receive_wait": fixture_wait, "frames": fixture_trace}
+            fixture_log.write_text(json.dumps(capture), encoding="utf-8")
     for row in fixture_trace:
         if row["slot"] is not None and row["sent_ns"] is not None:
             turnaround_ns = row["sent_ns"] - row["received_ns"]
@@ -440,7 +445,7 @@ def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=
 
 
 def trace_timing_frame(peer, trace, phase, request, received_ns, *, slot=None, reply=None, action="reply",
-                       wire_trace=False):
+                       wire_trace=False, wait=None):
     row = {
         "phase": phase, "slot": slot, "index": request.index, "command": request.command,
         "register": request.register, "received_ns": received_ns, "action": action,
@@ -454,9 +459,12 @@ def trace_timing_frame(peer, trace, phase, request, received_ns, *, slot=None, r
     if wire_trace:
         row["request_frame"] = request.frame.hex()
         row["reply_frame"] = reply.hex() if reply is not None else None
+    if wait is not None:
+        row["wait_enter_ns"], row["ready_ns"] = wait
 
 
-def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, warmup, wire_trace=False):
+def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, warmup, wire_trace=False,
+                        fixture_wait=False):
     first = 0x80 if inject_faults else 0x20
     phase = "fault" if inject_faults else "nominal"
     previous_slot = -1
@@ -465,6 +473,15 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, 
     recovering = False
     safe_prime = False
     for _ in range(128):
+        wait = None
+        if fixture_wait:
+            timeout = peer.gettimeout()
+            enter = time.perf_counter_ns()
+            readable, _, _ = select.select([peer], [], [], timeout)
+            ready = time.perf_counter_ns()
+            if not readable:
+                raise TimeoutError("Fixture waited for a scheduled PDO frame.")
+            wait = (enter, ready)
         frame = receive_frame(peer)
         received_ns = time.perf_counter_ns()
         if frame == previous:
@@ -511,7 +528,7 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, 
         if inject_faults and slot == 6:
             dropped += 1
             trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, action="drop",
-                               wire_trace=wire_trace)
+                               wire_trace=wire_trace, wait=wait)
             continue
         if inject_faults and slot == 4:
             low_wkc += 1
@@ -519,7 +536,7 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, 
         else:
             reply = request.reply(data, 3)
         trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, reply=reply,
-                           wire_trace=wire_trace)
+                           wire_trace=wire_trace, wait=wait)
     raise RuntimeError(f"Scheduled PDO phase {phase} did not complete.")
 
 

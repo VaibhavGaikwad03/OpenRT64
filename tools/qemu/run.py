@@ -221,6 +221,10 @@ def main():
                         help="trace the e1000 TDT handler and network send in the WHPX model capture")
     parser.add_argument("--soem-model-net-trace", action="store_true",
                         help="time the PCAP filter and Windows UDP send inside the QEMU transmit call")
+    parser.add_argument("--soem-fixture-wait-trace", action="store_true",
+                        help="trace UDP fixture select entry, readiness and receive return")
+    parser.add_argument("--soem-no-pcap", action="store_true",
+                        help="omit the QEMU PCAP filter and audit fixture and e1000 model evidence")
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
@@ -260,6 +264,8 @@ def main():
         parser.error("--soem-model-tx-trace requires --soem-model-trace and --soem-accel whpx")
     if args.soem_model_net_trace and not (args.soem_model_tx_trace and args.soem_transport == "udp"):
         parser.error("--soem-model-net-trace requires --soem-model-tx-trace and --soem-transport udp")
+    if (args.soem_fixture_wait_trace or args.soem_no_pcap) and not args.soem_model_net_trace:
+        parser.error("--soem-fixture-wait-trace and --soem-no-pcap require --soem-model-net-trace")
     if args.soem_model_trace:
         if not args.soem_wire_trace or not custom_qemu:
             parser.error("--soem-model-trace requires --soem-wire-trace and a patched --soem-qemu")
@@ -366,6 +372,10 @@ def main():
             log_name += "-tx"
         if args.soem_model_net_trace:
             log_name += "-net"
+        if args.soem_fixture_wait_trace:
+            log_name += "-wait"
+        if args.soem_no_pcap:
+            log_name += "-no-pcap"
         if timing:
             print(f"SOEM timing period_us={args.soem_period_us} load_workers={args.soem_load_workers} "
                   f"logical_cpus={max_workers}", flush=True)
@@ -377,7 +387,8 @@ def main():
             marker = "OPENRT64 SOEM TIMING CAPTURED" if timing else "OPENRT64 SOEM PASS"
             log = logs / f"{log_name}-{index:02}.log"
             fixture_log = thread_log = None
-            pcap = log.with_suffix(".pcap") if args.soem_wire_trace else None
+            capture_path = log.with_suffix(".pcap") if args.soem_wire_trace else None
+            pcap = None if args.soem_no_pcap else capture_path
             model_log = log.with_suffix(".e1000.log") if args.soem_model_trace else None
             boot_command = command.copy()
             if model_log:
@@ -393,14 +404,15 @@ def main():
                 thread_log = log.with_suffix(".threads.json")
             try:
                 if fixture_log is not None:
-                    for output in filter(None, (log, fixture_log, thread_log, pcap, model_log)):
+                    for output in filter(None, (log, fixture_log, thread_log, capture_path, model_log)):
                         output.unlink(missing_ok=True)
                 with cpu_load(args.soem_load_workers):
                     startup_prime = run_ethernet(
                         boot_command, log, QEMU_PASS_STATUS,
                         partial(exchange_soem, timing=timing, warmup=args.soem_warmup,
                                 pool_test=args.soem_tx_pool_test, fixture_log=fixture_log,
-                                previous_boot_prime=previous_boot_prime, wire_trace=args.soem_wire_trace),
+                                previous_boot_prime=previous_boot_prime, wire_trace=args.soem_wire_trace,
+                                fixture_wait=args.soem_fixture_wait_trace, pcap_enabled=not args.soem_no_pcap),
                         marker, thread_log=thread_log, accelerator=args.soem_accel,
                         transport=args.soem_transport or "tcp", pcap=pcap)
                     if not timing:
@@ -417,7 +429,8 @@ def main():
                         try:
                             audit_wire(log, lines, required=True, require_model=args.soem_model_trace,
                                        require_transmit=args.soem_model_tx_trace,
-                                       require_network=args.soem_model_net_trace)
+                                       require_network=args.soem_model_net_trace, expect_pcap=not args.soem_no_pcap,
+                                       expect_wait=args.soem_fixture_wait_trace)
                         except (KeyError, ValueError) as error:
                             raise RuntimeError(f"Invalid QEMU PDO capture: {error}") from error
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:

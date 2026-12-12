@@ -709,6 +709,28 @@ Across four 1 ms control boots, all 349 requests reached the fixture before cuto
 
 The 12 network-stage boots used one vCPU, local UDP and no added CPU load. They verified safe-output recovery in all 24 phases. The audit rejected missing or duplicated network-stage records, short PCAP and UDP writes, and impossible timestamp order. The initial smoke capture, a transmit capture with the new network events disabled, two functional SOEM boots and the raw Ethernet regression passed. Logs are under `logs/soem-e1000-model-net`.
 
+#### PCAP-disabled control and fixture readiness
+
+The Windows UDP fixture records QPC immediately before its readiness wait, when `select` returns a readable socket and when it has read and checked the frame. The audit joins those observations to QEMU's UDP send and classifies their timing against the guest cutoff using the TDT clock bounds. Readiness is the first observation in the fixture process after `select` returns. The interval to that observation can include socket delivery and scheduling delays. The subsequent read interval includes the Python timeout-mode `recv` path and frame-length validation. Both capture modes use the same fixture probe. [Capture commands](QEMU_LAB.md#build-qemu-with-the-e1000-model-trace)
+
+With capture disabled, QEMU starts without the PCAP filter. The fixture sidecar declares the mode, and the audit checks full UDP sends, requires zero PCAP timestamps and byte counts in the model trace, and pairs each scheduled request with the e1000 transmit fingerprint. It pairs fixture reply bytes with model writeback fingerprints and checks the corresponding guest descriptor's output, index, session, sequence, WKC and echo. The capture-enabled control also verifies the frames against the PCAP file.
+
+On 12 December 2026, the lab ran adjacent capture-on and capture-off boots for each period and WHPX interrupt-controller mode, reversing capture order across pairs. Each boot used one vCPU, UDP loopback, fail-fast transmit allocation and no added CPU load. The 100 µs profile included eight pairs, split evenly between the two interrupt-controller modes. All 26 replies with capture enabled and all 29 replies with capture disabled reached e1000 after cutoff. Both modes delivered 0/512 fresh nominal samples.
+
+| 100 µs interval, median | PCAP enabled, 26 requests | PCAP disabled, 29 requests |
+| --- | ---: | ---: |
+| QEMU network submission to UDP send entry | 12.4 µs | 0.5 µs |
+| UDP send | 23.7 µs | 37.7 µs |
+| Full QEMU network call | 36.6 µs | 39.8 µs |
+| UDP send entry to fixture readiness | 42.8 µs | 60.2 µs |
+| Fixture readiness to frame read | 15.6 µs | 22.3 µs |
+
+The median submission-to-UDP interval decreased in all eight pairs when capture was disabled. The full network call decreased in three pairs. With capture disabled, 21 of 29 requests entered the UDP send before the 80 µs cutoff. At fixture readiness, one request was before cutoff, 23 were after and five had overlapping timing bounds. For the 19 capture-disabled requests whose fixture wait checkpoint preceded UDP send entry, the median time from UDP entry to readiness was 76.2 µs and the median time from readiness to read was 32.0 µs. These observations leave host scheduling and socket delivery within the measured interval. The run sizes also reflect how many slots transmitted before the guest inhibited further outputs.
+
+The four 1 ms pairs delivered 256/256 fresh nominal samples in each capture mode. One of four boots in each mode also met the nominal jitter limit. Across nominal and fault phases, the fixture read all 751 requests before cutoff and deliberately withheld eight replies. The guest observed 741 of the 743 replies at its first descriptor checkpoint before cutoff, and four of those 741 never matched at the SOEM socket. These cases provide starting points for tracing the guest receive worker and packet socket.
+
+The 24 paired boots produced 3,072 audited slots and verified safe-output recovery in all 48 phases. Offline replay also accepted 61 earlier capture-enabled logs and rejected missing or contradictory capture files, incomplete UDP sends, unexpected PCAP activity and invalid readiness timestamps. A capture-disabled smoke boot without the readiness probe also missed the 100 µs deadline on all observed replies. The raw Ethernet regression passed. The first functional SOEM run passed one boot and failed the second when the fixture received an AL-status read while it expected an AL-control write during recovery. A two-boot repeat passed both boots, including the previous-boot sample check. Artifacts and replay output are under `logs/soem-pcap-control`.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

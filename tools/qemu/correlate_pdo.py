@@ -67,6 +67,7 @@ class TransmitSample:
     after: tuple[int, int]
     fixture_received: int
     cutoff: int
+    fixture_wait: tuple[int, int] | None
 
 
 def frame_fingerprint(frame):
@@ -76,7 +77,7 @@ def frame_fingerprint(frame):
     return value
 
 
-def read_model_trace(path, *, require_network=False):
+def read_model_trace(path, *, require_network=False, pcap_enabled=True):
     """Read e1000 writebacks, pin edges and optional transmit stage records."""
     with path.open("rb") as fp:
         raw = fp.read(1024 * 1024 + 1)
@@ -94,11 +95,18 @@ def read_model_trace(path, *, require_network=False):
             size, *stamps, written, sent = map(int, network.groups()[1:])
             key = (size, int(network[1], 16))
             sends = transmits.get(key)
-            if (not sends or sends[-1].network is not None or
-                    written != size + PCAP_RECORD_HEADER_BYTES or sent != size):
-                raise ValueError("Missing matching TDT event or incomplete PCAP/UDP write.")
+            if not sends or sends[-1].network is not None or sent != size:
+                raise ValueError("Missing matching TDT event or incomplete UDP write.")
+            if pcap_enabled:
+                if written != size + PCAP_RECORD_HEADER_BYTES:
+                    raise ValueError("Incomplete PCAP write.")
+                timed_stages = stamps
+            else:
+                if written or any(stamps[:4]):
+                    raise ValueError("Unexpected PCAP activity in a model-only capture.")
+                timed_stages = stamps[4:]
             last = sends[-1]
-            points = [last.submit, *stamps, last.submitted]
+            points = [last.submit, *timed_stages, last.submitted]
             if points != sorted(points):
                 raise ValueError("Invalid ordering of PCAP and UDP send timestamps.")
             sends[-1] = replace(last, network=ModelNetworkSend(*stamps))
@@ -260,6 +268,16 @@ def read_sidecar(log, extension, default):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
 
+def read_fixture(log):
+    capture = read_sidecar(log, ".fixture.json", None)
+    if capture is None or isinstance(capture, list):
+        return capture, True, False
+    if (not isinstance(capture, dict) or type(capture.get("pcap")) is not bool or
+            type(capture.get("receive_wait")) is not bool or not isinstance(capture.get("frames"), list)):
+        raise ValueError("Invalid fixture capture metadata.")
+    return capture["frames"], capture["pcap"], capture["receive_wait"]
+
+
 def pcap_frames(path):
     # This loopback capture contains only Ethernet frames from a short SOEM boot.
     with path.open("rb") as fp:
@@ -330,17 +348,26 @@ def guest_hpet_bounds(tick, anchors, frequency):
     return lower, upper
 
 
-def transmit_sample(row, marks, anchors, frequency, model, cutoff):
+def transmit_sample(row, marks, anchors, frequency, model, cutoff, *, trace_wait):
     enter, exit_tick = (int(marks[key]) for key in ("tdt_enter", "tdt_exit"))
     if not (int(anchors[1]["before"]) <= enter <= exit_tick <= int(anchors[2]["after"]) and
             exit_tick - enter == int(marks["tdt_return_ticks"]) - int(marks["tdt_ticks"])):
         raise ValueError("Missing or inconsistent absolute guest TDT bracket.")
     received = row["received_ns"]
     earliest_send = model.network.udp_enter if model.network is not None else model.submit
-    if received < earliest_send - QPC_ROUNDING_NS:
+    if type(received) is not int or received < earliest_send - QPC_ROUNDING_NS:
         raise ValueError("Fixture observed a request before the e1000 model submitted it.")
+    wait = None
+    if trace_wait:
+        entered, ready = row["wait_enter_ns"], row["ready_ns"]
+        if (model.network is None or type(entered) is not int or type(ready) is not int or
+                not 0 < entered <= ready <= received or ready < earliest_send - QPC_ROUNDING_NS):
+            raise ValueError("Invalid fixture socket readiness timestamps.")
+        wait = (entered, ready)
+    elif "wait_enter_ns" in row or "ready_ns" in row:
+        raise ValueError("Fixture socket readiness timestamps lack capture metadata.")
     return TransmitSample(model, exit_tick - enter, guest_hpet_bounds(enter, anchors, frequency),
-                          guest_hpet_bounds(exit_tick, anchors, frequency), received, cutoff)
+                          guest_hpet_bounds(exit_tick, anchors, frequency), received, cutoff, wait)
 
 
 def describe_model_transmits(phase, samples, frequency):
@@ -351,6 +378,9 @@ def describe_model_transmits(phase, samples, frequency):
     upper = min(s.model.entered - s.before[0] + QPC_ROUNDING_NS for s in samples.values())
     stages = {}
     network_stages = {}
+    capture_stages = {}
+    fixture_stages = {}
+    wait_order = Counter()
     cutoff_report = Counter()
     ns_per_tick = 2 * NS_PER_SECOND / sum(frequency)
     for slot, sample in samples.items():
@@ -360,14 +390,28 @@ def describe_model_transmits(phase, samples, frequency):
                         sample.fixture_received - tx.submit, sample.fixture_received - tx.submitted)
         if tx.network is not None:
             net = tx.network
-            network_stages[slot] = (net.dump_exit - net.dump_enter, net.write_exit - net.write_enter,
-                                    net.udp_enter - net.dump_exit, net.udp_exit - net.udp_enter,
+            network_stages[slot] = (net.udp_enter - tx.submit, net.udp_exit - net.udp_enter,
                                     sample.fixture_received - net.udp_enter,
                                     sample.fixture_received - net.udp_exit)
+            if net.dump_enter:
+                capture_stages[slot] = (net.dump_exit - net.dump_enter, net.write_exit - net.write_enter,
+                                        net.udp_enter - net.dump_exit)
+            if sample.fixture_wait is not None:
+                entered, ready = sample.fixture_wait
+                fixture_stages[slot] = (ready - entered, ready - net.udp_enter, ready - net.udp_exit,
+                                        sample.fixture_received - ready)
+                if entered < net.udp_enter - QPC_ROUNDING_NS:
+                    wait_order["wait_first"] += 1
+                elif entered > net.udp_enter + QPC_ROUNDING_NS:
+                    wait_order["udp_first"] += 1
+                else:
+                    wait_order["uncertain"] += 1
         if lower <= upper:
             boundaries = [("submit", tx.submit), ("fixture", sample.fixture_received)]
             if tx.network is not None:
                 boundaries.append(("udp", tx.network.udp_enter))
+            if sample.fixture_wait is not None:
+                boundaries.append(("ready", sample.fixture_wait[1]))
             for label, timestamp in boundaries:
                 if timestamp < sample.cutoff + lower:
                     cutoff_report[f"{label}_before"] += 1
@@ -380,17 +424,24 @@ def describe_model_transmits(phase, samples, frequency):
               "fixture_uncertain")
     if network_stages:
         fields += ("udp_before", "udp_after", "udp_uncertain")
+    if fixture_stages:
+        fields += ("ready_before", "ready_after", "ready_uncertain")
     print(f"  model_tx {phase} requests={len(samples)} offset_width_ns={width} " +
           " ".join(f"{field}={cutoff_report[field]}" for field in fields))
     print_stage_durations(("guest_tdt", "model_tdt", "entry_to_submit", "network_call", "send_return_to_exit",
                            "submit_to_fixture", "send_return_to_fixture"), stages)
-    if network_stages:
-        print_stage_durations(("pcap_filter", "pcap_writev", "filter_exit_to_udp", "udp_send",
-                               "udp_enter_to_fixture", "udp_return_to_fixture"), network_stages)
+    print_stage_durations(("pcap_filter", "pcap_writev", "filter_exit_to_udp"), capture_stages)
+    print_stage_durations(("submit_to_udp", "udp_send", "udp_enter_to_fixture", "udp_return_to_fixture"),
+                          network_stages)
+    if fixture_stages:
+        print("    fixture_wait " + " ".join(f"{field}={wait_order[field]}" for field in
+                                             ("wait_first", "udp_first", "uncertain")))
+        print_stage_durations(("select_wait", "udp_enter_to_ready", "udp_return_to_ready", "ready_to_receive"),
+                              fixture_stages)
     return lower, upper
 
 
-def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=None):
+def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=None, *, trace_wait=False):
     counts, = phase_rows(lines, "WIRE_COUNT", phase)
     records = phase_rows(lines, "WIRE", phase)
     if counts["overflow"] != "0" or int(counts["count"]) != len(records):
@@ -413,6 +464,7 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
     late_bounds = []
     model_samples = []
     tx_samples = {}
+    prior_fixture_end = 0
     tx_rows = {int(row["slot"]): row for row in phase_rows(lines, "TX", phase)} if transmits is not None else {}
     if transmits is not None and tx_rows.keys() != slots.keys():
         raise ValueError(f"Incomplete {phase} guest TDT trace.")
@@ -427,7 +479,7 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
         except (RuntimeError, struct.error) as error:
             raise ValueError(f"Invalid {phase} fixture request for slot {slot}.") from error
         if (request.command != LRW or len(request.data) != PDO_BYTES or request.index != row["index"] or
-                request.data[0] != first_output + slot or not frames[request.frame] or
+                request.data[0] != first_output + slot or (frames is not None and not frames[request.frame]) or
                 int(slots[slot]["send_ns"]) < 0):
             raise ValueError(f"Fixture request for {phase} slot {slot} disagrees with guest or QEMU capture.")
         key = (request.data[0], request.index, *PDO_CHANNEL.unpack_from(request.data)[1:])
@@ -436,13 +488,17 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
         cutoff = int(slots[slot]["release_cycles"]) * HPET_TICK_NS + cutoff_offset
         if transmits is not None:
             sends = transmits.get((len(request.frame), frame_fingerprint(request.frame)), [])
-            if len(sends) != 1 or frames[request.frame] != 1:
+            if len(sends) != 1 or (frames is not None and frames[request.frame] != 1):
                 raise ValueError(f"Missing or ambiguous TDT transmission for {phase} slot {slot}.")
-            tx_samples[slot] = transmit_sample(row, tx_rows[slot], anchors, frequency, sends[0], cutoff)
+            tx_samples[slot] = transmit_sample(row, tx_rows[slot], anchors, frequency, sends[0], cutoff,
+                                               trace_wait=trace_wait)
+        if trace_wait and row["wait_enter_ns"] < prior_fixture_end:
+            raise ValueError(f"Overlapping fixture receive intervals for {phase} slot {slot}.")
         if row["reply_frame"] is None:
-            if row["action"] != "drop" or row["sent_ns"] is not None or stamps or matched:
+            if row["action"] != "drop" or row["send_ns"] is not None or row["sent_ns"] is not None or stamps or matched:
                 raise ValueError(f"Invalid withheld reply evidence for {phase} slot {slot}.")
             report["withheld"] += 1
+            prior_fixture_end = row["received_ns"]
             continue
         if row["sent_ns"] is None or row["action"] != "reply":
             raise ValueError(f"Missing fixture send completion for {phase} slot {slot}.")
@@ -455,21 +511,26 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
         wkc = int.from_bytes(reply[-2:], "little")
         echo = reply_data[PDO_CHANNEL_BYTES + 1:] == request.data[1:PDO_CHANNEL_BYTES]
         if (reply != request.reply(reply_data, wkc) or reply_data[:PDO_CHANNEL_BYTES] != request.data[:PDO_CHANNEL_BYTES] or
-                len(stamps) > frames[reply] or any(int(s["wkc"]) != wkc or int(s["echo"]) != echo for s in stamps) or
+                (frames is not None and len(stamps) > frames[reply]) or
+                any(int(s["wkc"]) != wkc or int(s["echo"]) != echo for s in stamps) or
                 (matched and not stamps)):
             raise ValueError(f"Invalid receive evidence for {phase} slot {slot}.")
-        if frames[reply]:
+        if frames is not None and frames[reply]:
             report["qemu_rx"] += 1
+        received, send_start, sent = (row[key] for key in ("received_ns", "send_ns", "sent_ns"))
+        if any(type(stamp) is not int for stamp in (received, send_start, sent)) or not 0 < received <= send_start <= sent:
+            raise ValueError(f"Invalid fixture send ordering for {phase} slot {slot}.")
+        prior_fixture_end = sent
         descriptor = (guest_hpet_bounds(min(int(s["descriptor"]) for s in stamps), anchors, frequency)
                       if stamps else None)
         if model is not None:
             completions = model.get((len(reply), frame_fingerprint(reply)), [])
-            if not len(stamps) <= len(completions) <= frames[reply]:
-                raise ValueError(f"e1000 writeback count disagrees with capture for {phase} slot {slot}.")
+            if not len(stamps) <= len(completions) <= (frames[reply] if frames is not None else 1):
+                raise ValueError(f"Inconsistent e1000 writeback count for {phase} slot {slot}.")
             if completions:
+                report["model_dd"] += 1
                 first = completions[0]
-                received, send_start, sent = (row[key] for key in ("received_ns", "send_ns", "sent_ns"))
-                if not 0 < received <= send_start <= sent or first.ingress < send_start - QPC_ROUNDING_NS:
+                if first.ingress < send_start - QPC_ROUNDING_NS:
                     raise ValueError(f"Invalid host QPC ordering for {phase} slot {slot}.")
                 guest = slots[slot]
                 guest_send = (int(guest["release_cycles"]) * HPET_TICK_NS +
@@ -496,7 +557,8 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
     if transmits is not None and tx_samples.keys() != {slot for slot, row in tx_rows.items() if int(row["tdt_enter"])}:
         raise ValueError(f"Guest TDT write for {phase} lacks a matching fixture record.")
 
-    fields = ("fixture_sent", "qemu_rx", "guest_descriptor", "matched", "withheld", "before_cutoff", "after_cutoff",
+    receive_evidence = "qemu_rx" if frames is not None else "model_dd"
+    fields = ("fixture_sent", receive_evidence, "guest_descriptor", "matched", "withheld", "before_cutoff", "after_cutoff",
               "cutoff_uncertain", "extra_descriptors")
     print(f"  wire {phase} " + " ".join(f"{field}={report[field]}" for field in fields))
     if late_bounds:
@@ -507,22 +569,28 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
     return model_samples
 
 
-def audit_wire(log, lines, *, required=False, require_model=False, require_transmit=False, require_network=False):
+def audit_wire(log, lines, *, required=False, require_model=False, require_transmit=False, require_network=False,
+               expect_pcap=None, expect_wait=None):
     capture = log.with_suffix(".pcap")
     model_path = log.with_suffix(".e1000.log")
+    fixture, pcap_enabled, trace_wait = read_fixture(log)
+    require_network = require_network or not pcap_enabled or trace_wait
     use_model = require_model or require_transmit or require_network or model_path.exists()
     if not (required or use_model or capture.exists() or any(line.startswith("PDO WIRE_COUNT ") for line in lines)):
         return
-    frames = pcap_frames(capture)
-    fixture = read_sidecar(log, ".fixture.json", None)
     if fixture is None:
-        raise ValueError("Missing fixture sidecar for the QEMU capture.")
-    model, tx = read_model_trace(model_path, require_network=require_network) if use_model else (None, None)
+        raise ValueError("Missing fixture sidecar for the QEMU trace.")
+    if ((expect_pcap is not None and expect_pcap != pcap_enabled) or
+            (expect_wait is not None and expect_wait != trace_wait) or (not pcap_enabled and capture.exists())):
+        raise ValueError("Fixture capture metadata disagrees with the capture mode.")
+    frames = pcap_frames(capture) if pcap_enabled else None
+    model, tx = (read_model_trace(model_path, require_network=require_network, pcap_enabled=pcap_enabled)
+                 if use_model else (None, None))
     if require_transmit and not tx:
         raise ValueError("Missing e1000 model TDT events.")
     return {phase: describe_wire_phase(lines, phase,
                                        [row for row in fixture if row["phase"] == phase and row["slot"] is not None],
-                                       frames, model, tx or None)
+                                       frames, model, tx or None, trace_wait=trace_wait)
             for phase in ("nominal", "fault")}
 
 
@@ -768,7 +836,8 @@ def analyze(log):
     lines = log.read_text(encoding="utf-8").splitlines()
     host = read_sidecar(log, ".threads.json", {})
     samples = host.get("samples", [])
-    wire = read_sidecar(log, ".fixture.json", [])
+    wire, _, _ = read_fixture(log)
+    wire = wire or []
     coverage = (samples[0][1], samples[-1][0]) if len(samples) >= 2 else None
     counters = [(coverage, list(flat_intervals(samples, index))) for index in (2, 3)]
     capture = "valid" if "OPENRT64 SOEM TIMING CAPTURED" in lines else "incomplete"

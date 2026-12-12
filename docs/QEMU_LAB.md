@@ -73,6 +73,19 @@ Add `--soem-model-tx-trace` to the WHPX command to capture the e1000 transmit de
 
 Pair `--soem-model-net-trace` with `--soem-model-tx-trace --soem-transport udp` to time the PCAP filter, its `writev` and the Windows UDP send for each scheduled request. Rebuild the patched QEMU so `-trace help` lists `e1000_openrt64_net`. The same four capture files use a `-net` suffix in the basename. Packet capture stays enabled for the byte-for-byte audit. [PCAP and UDP send results](COMPONENT_LAB.md#pcap-capture-and-windows-udp-send)
 
+Use `--soem-fixture-wait-trace` to record the time immediately before the fixture calls `select`, after it sees the socket is readable and after it receives and validates the Ethernet frame. Use `--soem-no-pcap` to omit the QEMU capture filter. Both require `--soem-model-net-trace`. The commands below use the PowerShell setup above and keep the guest and fixture probes the same in both capture modes.
+
+```powershell
+$trace = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whpx',
+    '--soem-transport', 'udp', '--soem-period-us', '100', '--soem-tx-no-wait',
+    '--soem-tx-trace', '--soem-tx-clock', 'tsc', '--soem-rx-trace', '--soem-wire-trace',
+    '--soem-model-trace', '--soem-model-tx-trace', '--soem-model-net-trace', '--soem-fixture-wait-trace')
+& $py .\tools\qemu\run.py @trace
+& $py .\tools\qemu\run.py @trace --soem-no-pcap
+```
+
+Use `--soem-whpx-irqchip on` on both boots for the in-hypervisor interrupt controller and set the period to `1000` for the 1 ms profile. Alternate capture order across pairs and archive each pair before the next. The runner adds `-wait` and `-no-pcap` to the respective log basenames. With capture disabled, keep the serial log, `.fixture.json` and `.e1000.log` together for offline replay with `correlate_pdo.py`. The fixture sidecar declares the capture mode and the audit requires UDP send records, e1000 writeback evidence for observed guest descriptors and zero PCAP activity. Time to the readiness checkpoint can include Windows scheduling delay. [Capture control and fixture readiness](COMPONENT_LAB.md#pcap-disabled-control-and-fixture-readiness)
+
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 
 Use `--soem-tx-no-wait` to try fail-fast allocation for nonblocking raw packet sends. Add `--soem-tx-pool-test` to a timing run to exercise full transmit buffer and packet pools before the measured phases. Run the pool test with and without the fail-fast option to compare the allocation policies. [Transmit pool exhaustion](COMPONENT_LAB.md#transmit-pool-exhaustion)
