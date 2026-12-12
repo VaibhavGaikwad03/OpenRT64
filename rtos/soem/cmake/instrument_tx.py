@@ -67,6 +67,60 @@ RX_REPLACEMENTS = {
     ),
 }
 
+WIRE_DESCRIPTOR = (
+    '\tif (descriptor_stamp) {\n'
+    '\t\topenrt64_wire_descriptor(buf, len, irq_stamp, descriptor_stamp);\n'
+    '\t}\n'
+)
+
+RX_PATH_REPLACEMENTS = {
+    "eth_e1000.c": (
+        (WIRE_DESCRIPTOR, '\tconst unsigned int wire_token = descriptor_stamp ?\n'
+         '\t\topenrt64_wire_descriptor(buf, len, irq_stamp, descriptor_stamp) : 0;\n'),
+        ('\tif (!pkt) {\n\t\tLOG_ERR("Out of buffers");',
+         '\tif (!pkt) {\n'
+         '\t\topenrt64_rx_driver_drop(wire_token, descriptor_stamp, OPENRT64_RX_DRIVER_ALLOC);\n'
+         '\t\tLOG_ERR("Out of buffers");'),
+        ('\tif (net_pkt_write(pkt, buf, len)) {\n', '\tif (net_pkt_write(pkt, buf, len)) {\n'
+         '\t\topenrt64_rx_driver_drop(wire_token, descriptor_stamp, OPENRT64_RX_DRIVER_COPY);\n'),
+        ('\t\topenrt64_rx_record_descriptor(pkt, irq_stamp, descriptor_stamp);\n',
+         '\t\topenrt64_rx_record_descriptor(pkt, irq_stamp, descriptor_stamp);\n'
+         '\t\topenrt64_rx_link(pkt, wire_token);\n'),
+        ('\t\t\tnet_recv_data(get_iface(dev), pkt);\n',
+         '\t\t\tif (net_recv_data(get_iface(dev), pkt) < 0) {\n'
+         '\t\t\t\topenrt64_rx_packet_drop(pkt, OPENRT64_RX_DRIVER_HANDOFF);\n\t\t\t}\n'),
+    ),
+    "net_core.c": (
+        ('\t\tNET_DBG("Dropping pkt %p", pkt);\n\t\tnet_pkt_unref(pkt);\n',
+         '\t\tNET_DBG("Dropping pkt %p", pkt);\n'
+         '\t\topenrt64_rx_packet_drop(pkt, OPENRT64_RX_STACK_DROP);\n\t\tnet_pkt_unref(pkt);\n'),
+        ('drop:\n\tnet_pkt_unref(pkt);\n\tnet_stats_update_tc_recv_dropped',
+         'drop:\n\topenrt64_rx_packet_drop(pkt, OPENRT64_RX_STACK_DROP);\n'
+         '\tnet_pkt_unref(pkt);\n\tnet_stats_update_tc_recv_dropped'),
+        ('\t\tnet_stats_update_filter_rx_drop(net_pkt_iface(pkt));\n\t\tnet_pkt_unref(pkt);\n',
+         '\t\tnet_stats_update_filter_rx_drop(net_pkt_iface(pkt));\n'
+         '\t\topenrt64_rx_packet_drop(pkt, OPENRT64_RX_STACK_DROP);\n\t\tnet_pkt_unref(pkt);\n'),
+    ),
+    "connection.c": (
+        ('#include "net_private.h"\n', '#include "net_private.h"\n#include "e1000_rx_trace.h"\n'),
+        ('\tif (raw_pkt == NULL) {\n', '\tif (raw_pkt == NULL) {\n'
+         '\t\tif (!is_ip && conn->type == NET_SOCK_RAW) {\n'
+         '\t\t\topenrt64_rx_packet_drop(pkt, OPENRT64_RX_CLONE_ALLOC);\n\t\t}\n'),
+        ('\tif (conn->cb(conn, raw_pkt, NULL, NULL, conn->user_data) == NET_DROP) {\n',
+         '\tif (conn->cb(conn, raw_pkt, NULL, NULL, conn->user_data) == NET_DROP) {\n'
+         '\t\tif (!is_ip && conn->type == NET_SOCK_RAW) {\n'
+         '\t\t\topenrt64_rx_packet_drop(pkt, OPENRT64_RX_CLONE_DROP);\n\t\t}\n'),
+    ),
+    "sockets_packet.c": (
+        ('\t/* We do not handle any headers here,\n',
+         '\tif (!(flags & ZSOCK_MSG_PEEK)) {\n\t\topenrt64_rx_dequeue(pkt);\n\t}\n\n'
+         '\t/* We do not handle any headers here,\n'),
+        ('\tif (net_pkt_read(pkt, buf, recv_len)) {\n', '\tif (net_pkt_read(pkt, buf, recv_len)) {\n'
+         '\t\tif (!(flags & ZSOCK_MSG_PEEK)) {\n'
+         '\t\t\topenrt64_rx_packet_drop(pkt, OPENRT64_RX_SOCKET_COPY);\n\t\t}\n'),
+    ),
+}
+
 
 def replace_once(source, anchor, replacement, filename):
     if source.count(anchor) != 1:
@@ -74,7 +128,8 @@ def replace_once(source, anchor, replacement, filename):
     return source.replace(anchor, replacement, 1)
 
 
-def instrument(filename, source, *, socket_trace=False, no_wait=False, rx_trace=False, wire_trace=False):
+def instrument(filename, source, *, socket_trace=False, no_wait=False, rx_trace=False, wire_trace=False,
+               rx_path_trace=False):
     if filename == "eth_e1000.c" or socket_trace:
         for anchor, addition in INSERT_AFTER[filename]:
             source = replace_once(source, anchor, WITH_ENTRY_MARK.get(anchor, anchor) + addition, filename)
@@ -92,10 +147,10 @@ def instrument(filename, source, *, socket_trace=False, no_wait=False, rx_trace=
             source = replace_once(source, anchor, replacement, filename)
     if wire_trace:
         anchor = '\thexdump(buf, len, "%zd byte(s)", len);\n'
-        source = replace_once(source, anchor,
-                              '\tif (descriptor_stamp) {\n'
-                              '\t\topenrt64_wire_descriptor(buf, len, irq_stamp, descriptor_stamp);\n'
-                              '\t}\n' + anchor, filename)
+        source = replace_once(source, anchor, WIRE_DESCRIPTOR + anchor, filename)
+    if rx_path_trace:
+        for anchor, replacement in RX_PATH_REPLACEMENTS[filename]:
+            source = replace_once(source, anchor, replacement, filename)
     return source
 
 
@@ -107,12 +162,13 @@ if __name__ == "__main__":
     parser.add_argument("--no-wait", action="store_true")
     parser.add_argument("--rx-trace", action="store_true")
     parser.add_argument("--wire-trace", action="store_true")
+    parser.add_argument("--rx-path-trace", action="store_true")
     args = parser.parse_args()
     original, output = args.original, args.output
     try:
         source = instrument(original.name, original.read_text(encoding="utf-8"),
                             socket_trace=args.socket_trace, no_wait=args.no_wait, rx_trace=args.rx_trace,
-                            wire_trace=args.wire_trace)
+                            wire_trace=args.wire_trace, rx_path_trace=args.rx_path_trace)
     except ValueError as error:
         sys.exit(str(error))
     if not output.exists() or output.read_text(encoding="utf-8") != source:

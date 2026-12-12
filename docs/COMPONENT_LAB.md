@@ -731,6 +731,24 @@ The four 1 ms pairs delivered 256/256 fresh nominal samples in each capture mode
 
 The 24 paired boots produced 3,072 audited slots and verified safe-output recovery in all 48 phases. Offline replay also accepted 61 earlier capture-enabled logs and rejected missing or contradictory capture files, incomplete UDP sends, unexpected PCAP activity and invalid readiness timestamps. A capture-disabled smoke boot without the readiness probe also missed the 100 µs deadline on all observed replies. The raw Ethernet regression passed. The first functional SOEM run passed one boot and failed the second when the fixture received an AL-status read while it expected an AL-control write during recovery. A two-boot repeat passed both boots, including the previous-boot sample check. Artifacts and replay output are under `logs/soem-pcap-control`.
 
+#### Guest receive paths for unmatched PDO replies
+
+The optional guest probe links each scheduled PDO descriptor to a bounded record that follows the packet through the e1000 handoff, Zephyr RX worker, AF_PACKET FIFO and SOEM. The packet control block carries the record identifier through cloning. Its descriptor timestamp also has to match before a checkpoint can update the record. The guest records the pre-enqueue and post-dequeue checkpoints, early discard locations and whether SOEM accepted, rejected or expired the read. The trace distinguishes reads by the original slot, a later slot or a wait outside the scheduled grid. All records are printed after the phase, and the audit rejects missing records, descriptor overflow, inconsistent checkpoints and outcomes that disagree with the existing SOEM socket trace. [Capture commands](QEMU_LAB.md#build-qemu-with-the-e1000-model-trace)
+
+On 12 December 2026, ten 1 ms WHPX boots produced 854 observed replies, including 853 whose first guest descriptor was definitely before cutoff. Ten of those 853 went unmatched. The profiles used one vCPU, UDP loopback and no added load across both WHPX interrupt-controller modes. Eight boots ran with PCAP disabled and two with it enabled.
+
+| Outcome for the ten replies | Replies |
+| --- | ---: |
+| The original SOEM wait dequeued the reply and rejected it at its deadline | 5 |
+| A later scheduled slot dequeued the reply and rejected it as a mismatch | 1 |
+| A recovery wait dequeued the reply and rejected it as a mismatch | 4 |
+
+Three of the ten misses reached the RX worker before cutoff and crossed the pre-enqueue checkpoint after cutoff. Three crossed the pre-enqueue checkpoint before cutoff and were dequeued after cutoff. For the other four, the dequeue timing bounds overlapped cutoff and SOEM's deadline check recorded expiration. Seven misses occurred in the fault phase. The three nominal misses occurred in one boot, which delivered 26/64 fresh samples. Across all ten boots the nominal profile delivered 601/640 fresh samples, and one boot met the combined freshness and jitter goal.
+
+The four 100 µs boots delivered 0/256 fresh nominal samples. All 11 observed replies reached the guest descriptor after cutoff and recovery waits later rejected them as mismatches. Every observed descriptor in the 14-boot series reached a socket dequeue. There were no recorded allocation, clone, stack or socket-copy drops in those boots. The audit verified 1,792 slots and safe-output recovery in all 28 phases. These are results for the instrumented guest. The added timestamp reads and the probe's short interrupt locks can affect the timing.
+
+The earlier wire trace passed a TCP loopback smoke boot, and the new path probe passed a second TCP boot using PCAP without the model trace. Both functional SOEM boots and the raw Ethernet regression passed. Offline replay accepted 86 earlier captures. The audit rejected missing and duplicate path rows, the wrong descriptor key, reversed checkpoints, a missing dequeue and socket outcomes or wait identifiers that contradicted the guest match. Artifacts and replay output are under `logs/soem-guest-rx-path`.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

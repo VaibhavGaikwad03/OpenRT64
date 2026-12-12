@@ -43,6 +43,9 @@ static atomic_t rx_trace_enabled;
 /* Only the SOEM thread consumes this AF_PACKET socket in the lab. */
 static struct openrt64_rx_stamps socket_rx_stamps;
 static const void *active_rx_buffer;
+#if OPENRT64_SOEM_RX_PATH_TRACE
+static void wire_mark(struct net_pkt *pkt, enum openrt64_rx_point point, uint64_t now);
+#endif
 
 void openrt64_rx_trace_enable(bool enabled)
 {
@@ -69,6 +72,9 @@ void openrt64_rx_mark(struct net_pkt *pkt, enum openrt64_rx_point point)
 	if (irq != 0) {
 		const uint64_t now = openrt64_tx_tsc();
 		memcpy(stamps + point * sizeof(now), &now, sizeof(now));
+#if OPENRT64_SOEM_RX_PATH_TRACE
+		wire_mark(pkt, point, now);
+#endif
 	}
 }
 
@@ -94,6 +100,11 @@ struct wire_descriptor {
 	uint16_t wkc;
 	uint8_t output, index;
 	bool echo;
+#if OPENRT64_SOEM_RX_PATH_TRACE
+	uint64_t handoff, worker, queue, dequeue, finish;
+	int64_t slot_cutoff_us;
+	enum openrt64_rx_outcome outcome;
+#endif
 };
 
 static struct wire_descriptor wire_descriptors[128];
@@ -108,22 +119,22 @@ void openrt64_wire_start(uint8_t first_output, unsigned int slots)
 	wire_end_output = first_output + slots;
 }
 
-void openrt64_wire_descriptor(const uint8_t *frame, size_t length, uint64_t irq, uint64_t descriptor)
+unsigned int openrt64_wire_descriptor(const uint8_t *frame, size_t length, uint64_t irq, uint64_t descriptor)
 {
 	if (length < WIRE_WKC + EC_WKCSIZE ||
 	    sys_get_be16(frame + offsetof(ec_etherheadert, etype)) != ETH_P_ECAT) {
-		return;
+		return 0;
 	}
 	const uint8_t *datagram = frame + ETH_HEADERSIZE;
 	const uint8_t *data = frame + WIRE_DATA;
 	if (datagram[offsetof(ec_comt, command)] != EC_CMD_LRW ||
 	    sys_get_le16(datagram + offsetof(ec_comt, dlength)) != 2 * WIRE_CHANNEL_BYTES ||
 	    data[0] < wire_first_output || data[0] >= wire_end_output) {
-		return;
+		return 0;
 	}
 	if (wire_count == ARRAY_SIZE(wire_descriptors)) {
 		++wire_overflow;
-		return;
+		return 0;
 	}
 	wire_descriptors[wire_count++] = (struct wire_descriptor) {
 		.session = sys_get_le64(data + WIRE_SESSION),
@@ -136,11 +147,124 @@ void openrt64_wire_descriptor(const uint8_t *frame, size_t length, uint64_t irq,
 		.echo = memcmp(data + WIRE_SESSION, data + WIRE_CHANNEL_BYTES + WIRE_SESSION,
 			       WIRE_CHANNEL_BYTES - WIRE_SESSION) == 0,
 	};
+	return wire_count;
 }
+
+#if OPENRT64_SOEM_RX_PATH_TRACE
+/* The guest uses one vCPU. Guard updates so disabling the trace freezes the rows. */
+static struct wire_descriptor *wire_lookup(unsigned int token, uint64_t descriptor)
+{
+	if (token == 0 || token > wire_count || !atomic_get(&rx_trace_enabled)) {
+		return NULL;
+	}
+	struct wire_descriptor *row = &wire_descriptors[token - 1];
+	return row->descriptor == descriptor ? row : NULL;
+}
+
+static unsigned int wire_packet_token(struct net_pkt *pkt)
+{
+	const uint8_t *cb = net_pkt_cb(pkt);
+	unsigned int token;
+	memcpy(&token, cb + offsetof(struct openrt64_rx_stamps, wire_token), sizeof(token));
+	return token;
+}
+
+static uint64_t wire_packet_descriptor(struct net_pkt *pkt)
+{
+	const uint8_t *cb = net_pkt_cb(pkt);
+	uint64_t descriptor;
+	memcpy(&descriptor, cb + OPENRT64_RX_DESCRIPTOR * sizeof(descriptor), sizeof(descriptor));
+	return descriptor;
+}
+
+void openrt64_rx_link(struct net_pkt *pkt, unsigned int token)
+{
+	uint8_t *cb = net_pkt_cb(pkt);
+	memcpy(cb + offsetof(struct openrt64_rx_stamps, wire_token), &token, sizeof(token));
+}
+
+static void wire_mark(struct net_pkt *pkt, enum openrt64_rx_point point, uint64_t now)
+{
+	const unsigned int token = wire_packet_token(pkt);
+	if (!token) {
+		return;
+	}
+	const unsigned int key = irq_lock();
+	struct wire_descriptor *row = wire_lookup(token, wire_packet_descriptor(pkt));
+	if (row) {
+		switch (point) {
+		case OPENRT64_RX_HANDOFF:
+			row->handoff = now;
+			break;
+		case OPENRT64_RX_WORKER:
+			row->worker = now;
+			break;
+		case OPENRT64_RX_SOCKET_QUEUE:
+			row->queue = now;
+			break;
+		default:
+			break;
+		}
+	}
+	irq_unlock(key);
+}
+
+void openrt64_rx_dequeue(struct net_pkt *pkt)
+{
+	const unsigned int token = wire_packet_token(pkt);
+	if (!token) {
+		return;
+	}
+	const unsigned int key = irq_lock();
+	struct wire_descriptor *row = wire_lookup(token, wire_packet_descriptor(pkt));
+	if (row) {
+		row->dequeue = openrt64_tx_tsc();
+	}
+	irq_unlock(key);
+}
+
+static void wire_finish(unsigned int token, uint64_t descriptor, enum openrt64_rx_outcome outcome,
+			uint64_t now, int64_t slot_cutoff_us)
+{
+	if (!token) {
+		return;
+	}
+	const unsigned int key = irq_lock();
+	struct wire_descriptor *row = wire_lookup(token, descriptor);
+	if (row && row->outcome == OPENRT64_RX_PENDING &&
+	    (outcome != OPENRT64_RX_STACK_DROP || !row->queue)) {
+		row->outcome = outcome;
+		row->finish = now ? now : openrt64_tx_tsc();
+		row->slot_cutoff_us = slot_cutoff_us;
+	}
+	irq_unlock(key);
+}
+
+void openrt64_rx_driver_drop(unsigned int token, uint64_t descriptor, enum openrt64_rx_outcome reason)
+{
+	wire_finish(token, descriptor, reason, 0, 0);
+}
+
+void openrt64_rx_packet_drop(struct net_pkt *pkt, enum openrt64_rx_outcome reason)
+{
+	wire_finish(wire_packet_token(pkt), wire_packet_descriptor(pkt), reason, 0, 0);
+}
+
+static void wire_socket_result(enum openrt64_rx_outcome outcome, uint64_t read, int64_t slot_cutoff_us)
+{
+	if (read) {
+		wire_finish(socket_rx_stamps.wire_token, socket_rx_stamps.ticks[OPENRT64_RX_DESCRIPTOR],
+			    outcome, read, slot_cutoff_us);
+	}
+}
+#endif
 
 void openrt64_wire_print(const char *phase)
 {
 	printk("PDO WIRE_COUNT %s count=%u overflow=%u\n", phase, wire_count, wire_overflow);
+#if OPENRT64_SOEM_RX_PATH_TRACE
+	printk("PDO RX_PATH_COUNT %s count=%u\n", phase, wire_count);
+#endif
 	for (unsigned int i = 0; i < wire_count; ++i) {
 		const struct wire_descriptor *row = &wire_descriptors[i];
 		printk("PDO WIRE %s output=%u index=%u session=%llu sequence=%llu wkc=%u echo=%u "
@@ -148,6 +272,21 @@ void openrt64_wire_print(const char *phase)
 		       (unsigned long long)row->session, (unsigned long long)row->sequence,
 		       (unsigned int)row->wkc, (unsigned int)row->echo, (unsigned long long)row->irq,
 		       (unsigned long long)row->descriptor);
+#if OPENRT64_SOEM_RX_PATH_TRACE
+		static const char *const outcomes[] = {
+			[OPENRT64_RX_PENDING] = "pending", [OPENRT64_RX_DRIVER_ALLOC] = "driver_alloc",
+			[OPENRT64_RX_DRIVER_COPY] = "driver_copy", [OPENRT64_RX_DRIVER_HANDOFF] = "driver_handoff",
+			[OPENRT64_RX_STACK_DROP] = "stack_drop", [OPENRT64_RX_CLONE_ALLOC] = "clone_alloc",
+			[OPENRT64_RX_CLONE_DROP] = "clone_drop", [OPENRT64_RX_SOCKET_COPY] = "socket_copy",
+			[OPENRT64_RX_EXPIRED] = "expired", [OPENRT64_RX_MISMATCH] = "mismatch",
+			[OPENRT64_RX_MATCHED] = "matched",
+		};
+		printk("PDO RX_PATH %s descriptor=%llu handoff=%llu worker=%llu queue=%llu dequeue=%llu "
+		       "finish=%llu outcome=%s slot_cutoff_us=%lld\n", phase, (unsigned long long)row->descriptor,
+		       (unsigned long long)row->handoff, (unsigned long long)row->worker,
+		       (unsigned long long)row->queue, (unsigned long long)row->dequeue,
+		       (unsigned long long)row->finish, outcomes[row->outcome], (long long)row->slot_cutoff_us);
+#endif
 	}
 }
 #endif
@@ -443,7 +582,8 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 			}
 		}
 #if OPENRT64_SOEM_RX_TRACE
-		const bool trace_rx = timing && timing->slot_cutoff_us > 0 && atomic_get(&rx_trace_enabled);
+		const bool trace_rx = (OPENRT64_SOEM_RX_PATH_TRACE || (timing && timing->slot_cutoff_us > 0)) &&
+				      atomic_get(&rx_trace_enabled);
 		if (trace_rx) {
 			socket_rx_stamps = (struct openrt64_rx_stamps){ 0 };
 			active_rx_buffer = port->incoming;
@@ -466,9 +606,16 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 		}
 		const int64_t received_cycles = k_cycle_get_64();
 		if ((int64_t)k_cyc_to_us_floor64(received_cycles) >= deadline) {
+#if OPENRT64_SOEM_RX_PATH_TRACE
+			wire_socket_result(OPENRT64_RX_EXPIRED, rx_read, timing ? timing->slot_cutoff_us : 0);
+#endif
 			break;
 		}
 		const int wkc = match_frame(port, idx, received);
+#if OPENRT64_SOEM_RX_PATH_TRACE
+		wire_socket_result(wkc >= 0 ? OPENRT64_RX_MATCHED : OPENRT64_RX_MISMATCH,
+				   rx_read, timing ? timing->slot_cutoff_us : 0);
+#endif
 		if (wkc >= 0) {
 			if (timing) {
 				timing->receive_cycles = received_cycles;

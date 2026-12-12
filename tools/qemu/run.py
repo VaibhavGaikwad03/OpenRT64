@@ -215,6 +215,8 @@ def main():
                         help="trace e1000 interrupt, RX worker and delivery to the SOEM socket")
     parser.add_argument("--soem-wire-trace", action="store_true",
                         help="capture QEMU frames and late guest e1000 descriptor observations")
+    parser.add_argument("--soem-rx-path-trace", action="store_true",
+                        help="follow each guest PDO descriptor through RX worker, AF_PACKET and SOEM")
     parser.add_argument("--soem-model-trace", action="store_true",
                         help="capture e1000 model writeback and RX pin edges using patched Windows QEMU")
     parser.add_argument("--soem-model-tx-trace", action="store_true",
@@ -260,6 +262,8 @@ def main():
         parser.error("--soem-rx-trace requires --soem-tx-trace and --soem-tx-clock tsc")
     if args.soem_wire_trace and not args.soem_rx_trace:
         parser.error("--soem-wire-trace requires --soem-rx-trace")
+    if args.soem_rx_path_trace and not args.soem_wire_trace:
+        parser.error("--soem-rx-path-trace requires --soem-wire-trace")
     if args.soem_model_tx_trace and not (args.soem_model_trace and args.soem_accel == "whpx"):
         parser.error("--soem-model-tx-trace requires --soem-model-trace and --soem-accel whpx")
     if args.soem_model_net_trace and not (args.soem_model_tx_trace and args.soem_transport == "udp"):
@@ -337,6 +341,8 @@ def main():
             name += "-rx"
         if args.soem_wire_trace:
             name += "-wire"
+        if args.soem_rx_path_trace:
+            name += "-rx-path"
         build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
                       f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
                       f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
@@ -348,11 +354,14 @@ def main():
                       f"-DOPENRT64_SOEM_TX_POOL_TEST={'ON' if args.soem_tx_pool_test else 'OFF'}",
                       f"-DOPENRT64_SOEM_RX_TRACE={'ON' if args.soem_rx_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_WIRE_TRACE={'ON' if args.soem_wire_trace else 'OFF'}",
+                      f"-DOPENRT64_SOEM_RX_PATH_TRACE={'ON' if args.soem_rx_path_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
         if fast:
             build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")
         if args.soem_rx_trace:
-            build_args.extend(("-DCONFIG_NET_PKT_CONTROL_BLOCK=y", "-DCONFIG_NET_PKT_CONTROL_BLOCK_SIZE=40"))
+            control_block_size = 48 if args.soem_rx_path_trace else 40
+            build_args.extend(("-DCONFIG_NET_PKT_CONTROL_BLOCK=y",
+                               f"-DCONFIG_NET_PKT_CONTROL_BLOCK_SIZE={control_block_size}"))
         images = build(ROOT / "rtos" / "soem", LAB / name, args.clean, build_args,
                        conf="../raw_ethernet/prj.conf")
         log_name = f"{name}-load{args.soem_load_workers}" if args.soem_load_workers else name
@@ -430,7 +439,7 @@ def main():
                             audit_wire(log, lines, required=True, require_model=args.soem_model_trace,
                                        require_transmit=args.soem_model_tx_trace,
                                        require_network=args.soem_model_net_trace, expect_pcap=not args.soem_no_pcap,
-                                       expect_wait=args.soem_fixture_wait_trace)
+                                       expect_wait=args.soem_fixture_wait_trace, require_rx_path=args.soem_rx_path_trace)
                         except (KeyError, ValueError) as error:
                             raise RuntimeError(f"Invalid QEMU PDO capture: {error}") from error
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:

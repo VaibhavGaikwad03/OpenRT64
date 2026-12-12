@@ -441,7 +441,59 @@ def describe_model_transmits(phase, samples, frequency):
     return lower, upper
 
 
-def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=None, *, trace_wait=False):
+RX_PATH_POINTS = ("handoff", "worker", "queue", "dequeue")
+RX_PATH_OUTCOMES = {
+    "pending": range(5), "driver_alloc": (0,), "driver_copy": (0,), "driver_handoff": (1,),
+    "stack_drop": (1, 2), "clone_alloc": (2,), "clone_drop": (2,),
+    "socket_copy": (4,), "expired": (4,), "mismatch": (4,), "matched": (4,),
+}
+RX_SOCKET_OUTCOMES = ("expired", "mismatch", "matched")
+
+
+def read_rx_paths(lines, phase, descriptors, begin, end, cutoffs):
+    counts, = phase_rows(lines, "RX_PATH_COUNT", phase)
+    paths = phase_rows(lines, "RX_PATH", phase)
+    ids = [int(row["descriptor"]) for row in paths]
+    if (int(counts["count"]) != len(paths) or ids != [int(row["descriptor"]) for row in descriptors] or
+            ids != sorted(set(ids))):
+        raise ValueError(f"Incomplete or ambiguous {phase} guest RX path trace.")
+    for ident, row in zip(ids, paths):
+        points = [int(row[key]) for key in RX_PATH_POINTS]
+        seen = [stamp for stamp in points if stamp]
+        outcome = row["outcome"]
+        finish, wait = int(row["finish"]), int(row["slot_cutoff_us"])
+        if (outcome not in RX_PATH_OUTCOMES or len(seen) not in RX_PATH_OUTCOMES[outcome] or
+                points != seen + [0] * (len(points) - len(seen)) or seen != sorted(seen) or
+                not begin <= ident <= min(seen, default=end) or max(seen, default=ident) > end or
+                (finish == 0) != (outcome == "pending") or
+                (finish and not max(seen, default=ident) <= finish <= end) or
+                (wait and (outcome not in RX_SOCKET_OUTCOMES or wait not in cutoffs))):
+            raise ValueError(f"Invalid {phase} guest RX path for descriptor {ident}.")
+    return dict(zip(ids, paths))
+
+
+def describe_rx_path_miss(phase, slot, path, cutoff, anchors, frequency):
+    updates = [(label, int(path[label])) for label in (*RX_PATH_POINTS, "finish") if int(path[label])]
+    last_before = "descriptor"
+    next_relation = "unobserved"
+    for label, stamp in updates:
+        lo, hi = guest_hpet_bounds(stamp, anchors, frequency)
+        if hi < cutoff:
+            last_before = label
+        else:
+            next_relation = f"{label}_{'after' if lo >= cutoff else 'uncertain'}"
+            break
+    wait = int(path["slot_cutoff_us"])
+    if wait:
+        consumer = "same_slot" if wait == cutoff // 1000 else "other_slot"
+    else:
+        consumer = "outside_slots" if path["outcome"] in RX_SOCKET_OUTCOMES else "none"
+    print(f"    rx_path_miss {phase} slot={slot} last_before={last_before} next={next_relation} "
+          f"outcome={path['outcome']} consumer={consumer}")
+
+
+def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=None, *, trace_wait=False,
+                        trace_rx_path=False):
     counts, = phase_rows(lines, "WIRE_COUNT", phase)
     records = phase_rows(lines, "WIRE", phase)
     if counts["overflow"] != "0" or int(counts["count"]) != len(records):
@@ -452,6 +504,14 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
     anchors = phase_rows(lines, "TX_ANCHOR", phase)
     frequency = tsc_frequency_bounds(anchors, slots)
     begin, end = int(anchors[1]["before"]), int(anchors[2]["after"])
+    paths = {}
+    socket_reads = {}
+    if trace_rx_path:
+        cutoffs = {(int(slot["release_cycles"]) * HPET_TICK_NS + cutoff_offset) // 1000 for slot in slots.values()}
+        paths = read_rx_paths(lines, phase, records, begin, end, cutoffs)
+        socket_reads = {int(row["slot"]): row for row in phase_rows(lines, "RX", phase)}
+        if socket_reads.keys() != slots.keys():
+            raise ValueError(f"Incomplete {phase} socket read trace for the guest RX paths.")
     observed = defaultdict(list)
     for row in records:
         irq, descriptor = int(row["irq"]), int(row["descriptor"])
@@ -539,6 +599,19 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
                                                  first, descriptor))
         if not stamps:
             continue
+        if trace_rx_path:
+            linked = [paths[int(stamp["descriptor"])] for stamp in stamps]
+            accepted = [path for path in linked if path["outcome"] == "matched"]
+            if (len(accepted) != int(matched) or
+                    (matched and (int(accepted[0]["slot_cutoff_us"]) != cutoff // 1000 or
+                                  any(accepted[0][key] != socket_reads[slot][key] for key in
+                                      ("descriptor", "handoff", "worker", "queue")) or
+                                  accepted[0]["finish"] != socket_reads[slot]["read"]))):
+                raise ValueError(f"Guest RX path disagrees with socket match for {phase} slot {slot}.")
+            if not matched and descriptor[1] < cutoff:
+                first_path = min(linked, key=lambda path: int(path["descriptor"]))
+                describe_rx_path_miss(phase, slot, first_path, cutoff, anchors, frequency)
+                report["before_unmatched"] += 1
         report["guest_descriptor"] += 1
         report["extra_descriptors"] += len(stamps) - 1
         report["matched"] += matched
@@ -561,6 +634,10 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
     fields = ("fixture_sent", receive_evidence, "guest_descriptor", "matched", "withheld", "before_cutoff", "after_cutoff",
               "cutoff_uncertain", "extra_descriptors")
     print(f"  wire {phase} " + " ".join(f"{field}={report[field]}" for field in fields))
+    if trace_rx_path:
+        outcomes = Counter(row["outcome"] for row in paths.values())
+        print(f"  rx_path {phase} descriptors={len(paths)} before_unmatched={report['before_unmatched']} " +
+              " ".join(f"{name}={outcomes[name]}" for name in RX_PATH_OUTCOMES))
     if late_bounds:
         print(f"    descriptor_late_ns={min(lo for lo, _ in late_bounds)}..{max(hi for _, hi in late_bounds)}")
     offset = describe_model_transmits(phase, tx_samples, frequency) if transmits is not None else None
@@ -570,13 +647,15 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
 
 
 def audit_wire(log, lines, *, required=False, require_model=False, require_transmit=False, require_network=False,
-               expect_pcap=None, expect_wait=None):
+               expect_pcap=None, expect_wait=None, require_rx_path=False):
     capture = log.with_suffix(".pcap")
     model_path = log.with_suffix(".e1000.log")
     fixture, pcap_enabled, trace_wait = read_fixture(log)
     require_network = require_network or not pcap_enabled or trace_wait
     use_model = require_model or require_transmit or require_network or model_path.exists()
-    if not (required or use_model or capture.exists() or any(line.startswith("PDO WIRE_COUNT ") for line in lines)):
+    trace_rx_path = require_rx_path or any(line.startswith(("PDO RX_PATH_COUNT ", "PDO RX_PATH ")) for line in lines)
+    if not (required or use_model or trace_rx_path or capture.exists() or
+            any(line.startswith("PDO WIRE_COUNT ") for line in lines)):
         return
     if fixture is None:
         raise ValueError("Missing fixture sidecar for the QEMU trace.")
@@ -590,7 +669,7 @@ def audit_wire(log, lines, *, required=False, require_model=False, require_trans
         raise ValueError("Missing e1000 model TDT events.")
     return {phase: describe_wire_phase(lines, phase,
                                        [row for row in fixture if row["phase"] == phase and row["slot"] is not None],
-                                       frames, model, tx or None, trace_wait=trace_wait)
+                                       frames, model, tx or None, trace_wait=trace_wait, trace_rx_path=trace_rx_path)
             for phase in ("nominal", "fault")}
 
 

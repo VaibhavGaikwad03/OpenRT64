@@ -86,6 +86,17 @@ $trace = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whp
 
 Use `--soem-whpx-irqchip on` on both boots for the in-hypervisor interrupt controller and set the period to `1000` for the 1 ms profile. Alternate capture order across pairs and archive each pair before the next. The runner adds `-wait` and `-no-pcap` to the respective log basenames. With capture disabled, keep the serial log, `.fixture.json` and `.e1000.log` together for offline replay with `correlate_pdo.py`. The fixture sidecar declares the capture mode and the audit requires UDP send records, e1000 writeback evidence for observed guest descriptors and zero PCAP activity. Time to the readiness checkpoint can include Windows scheduling delay. [Capture control and fixture readiness](COMPONENT_LAB.md#pcap-disabled-control-and-fixture-readiness)
 
+Add `--soem-rx-path-trace` to a wire trace to follow each observed PDO descriptor through the guest receive path, including replies that never matched their original slot. This command uses the PowerShell setup above, the 1 ms profile and the model trace with PCAP disabled.
+
+```powershell
+& $py .\tools\qemu\run.py --target soem-timing --soem-qemu $qemu --soem-accel whpx `
+    --soem-transport udp --soem-tx-no-wait --soem-tx-trace --soem-tx-clock tsc --soem-rx-trace `
+    --soem-wire-trace --soem-rx-path-trace --soem-model-trace --soem-model-tx-trace `
+    --soem-model-net-trace --soem-no-pcap --repeat 4
+```
+
+The build and logs add `-rx-path`. Keep the same wire sidecars for offline replay. `correlate_pdo.py` prints an `rx_path_miss` line for each unmatched slot whose first descriptor was definitely before cutoff, including the last checkpoint before cutoff, the terminal outcome and which wait consumed the reply. The queue checkpoint is just before the FIFO put. [Guest receive paths for unmatched PDO replies](COMPONENT_LAB.md#guest-receive-paths-for-unmatched-pdo-replies)
+
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 
 Use `--soem-tx-no-wait` to try fail-fast allocation for nonblocking raw packet sends. Add `--soem-tx-pool-test` to a timing run to exercise full transmit buffer and packet pools before the measured phases. Run the pool test with and without the fail-fast option to compare the allocation policies. [Transmit pool exhaustion](COMPONENT_LAB.md#transmit-pool-exhaustion)

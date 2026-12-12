@@ -60,6 +60,7 @@ option(OPENRT64_SOEM_TX_NO_WAIT "Use fail-fast allocation for nonblocking raw pa
 option(OPENRT64_SOEM_TX_POOL_TEST "Exhaust the transmit pools in the QEMU timing guest" OFF)
 option(OPENRT64_SOEM_RX_TRACE "Trace e1000 receive stages in the QEMU timing guest" OFF)
 option(OPENRT64_SOEM_WIRE_TRACE "Record scheduled PDOs at the guest receive descriptor" OFF)
+option(OPENRT64_SOEM_RX_PATH_TRACE "Follow each scheduled PDO through the guest receive path" OFF)
 set(OPENRT64_SOEM_PERIOD_US 1000 CACHE STRING "Scheduled PDO period in microseconds")
 if(OPENRT64_SOEM_TX_TSC AND NOT OPENRT64_SOEM_TX_TRACE)
   message(FATAL_ERROR "TSC checkpoints require the e1000 transmit trace")
@@ -82,6 +83,10 @@ endif()
 if(OPENRT64_SOEM_WIRE_TRACE AND NOT OPENRT64_SOEM_RX_TRACE)
   message(FATAL_ERROR "Wire tracing requires e1000 receive tracing")
 endif()
+if(OPENRT64_SOEM_RX_PATH_TRACE AND (NOT OPENRT64_SOEM_WIRE_TRACE OR
+   CONFIG_NET_PKT_CONTROL_BLOCK_SIZE LESS 48))
+  message(FATAL_ERROR "Receive-path tracing requires wire tracing and a 48-byte packet control block")
+endif()
 target_compile_definitions(app PRIVATE
   OPENRT64_SOEM_TIMING=$<BOOL:${OPENRT64_SOEM_TIMING}>
   OPENRT64_SOEM_SPIN_RELEASE=$<BOOL:${OPENRT64_SOEM_SPIN_RELEASE}>
@@ -93,6 +98,7 @@ target_compile_definitions(app PRIVATE
   OPENRT64_SOEM_TX_POOL_TEST=$<BOOL:${OPENRT64_SOEM_TX_POOL_TEST}>
   OPENRT64_SOEM_RX_TRACE=$<BOOL:${OPENRT64_SOEM_RX_TRACE}>
   OPENRT64_SOEM_WIRE_TRACE=$<BOOL:${OPENRT64_SOEM_WIRE_TRACE}>
+  OPENRT64_SOEM_RX_PATH_TRACE=$<BOOL:${OPENRT64_SOEM_RX_PATH_TRACE}>
   OPENRT64_SOEM_PERIOD_US=${OPENRT64_SOEM_PERIOD_US}
 )
 target_compile_options(app PRIVATE -Wall -Wextra -Werror)
@@ -111,9 +117,18 @@ if(OPENRT64_SOEM_TX_TRACE)
     if(OPENRT64_SOEM_WIRE_TRACE)
       list(APPEND driver_trace_options --wire-trace)
     endif()
+    set(rx_trace_options --rx-trace)
+    if(OPENRT64_SOEM_RX_PATH_TRACE)
+      list(APPEND driver_trace_options --rx-path-trace)
+      list(APPEND rx_trace_options --rx-path-trace)
+      add_tx_trace_source(subsys__net__ip subsys/net/ip/connection.c --rx-path-trace)
+      foreach(target drivers__ethernet subsys__net__ip subsys__net)
+        target_compile_definitions(${target} PRIVATE OPENRT64_SOEM_RX_PATH_TRACE=1)
+      endforeach()
+    endif()
     add_tx_trace_source(drivers__ethernet drivers/ethernet/eth_e1000.c ${driver_trace_options})
-    add_tx_trace_source(subsys__net__ip subsys/net/ip/net_core.c --rx-trace)
-    add_tx_trace_source(subsys__net subsys/net/lib/sockets/sockets_packet.c --rx-trace)
+    add_tx_trace_source(subsys__net__ip subsys/net/ip/net_core.c ${rx_trace_options})
+    add_tx_trace_source(subsys__net subsys/net/lib/sockets/sockets_packet.c ${rx_trace_options})
   else()
     add_tx_trace_source(drivers__ethernet drivers/ethernet/eth_e1000.c)
   endif()
@@ -145,6 +160,7 @@ target_compile_definitions(soem_core PRIVATE
   OPENRT64_SOEM_TX_SOCKET=$<BOOL:${OPENRT64_SOEM_TX_SOCKET}>
   OPENRT64_SOEM_TX_POOL_TEST=$<BOOL:${OPENRT64_SOEM_TX_POOL_TEST}>
   OPENRT64_SOEM_RX_TRACE=$<BOOL:${OPENRT64_SOEM_RX_TRACE}>
+  OPENRT64_SOEM_RX_PATH_TRACE=$<BOOL:${OPENRT64_SOEM_RX_PATH_TRACE}>
 )
 target_link_libraries(soem_core PRIVATE zephyr_interface)
 target_link_libraries(app PRIVATE soem_core)
