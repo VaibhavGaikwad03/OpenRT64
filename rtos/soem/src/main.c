@@ -811,6 +811,9 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	k_msleep(10);
 	const struct tx_clock_anchor begin = sample_tx_clock();
 #endif
+#if OPENRT64_SOEM_WIRE_TRACE
+	openrt64_wire_start(first_output, PDO_TIMING_SLOTS);
+#endif
 #if OPENRT64_SOEM_RX_TRACE
 	openrt64_rx_trace_enable(true);
 #endif
@@ -856,10 +859,10 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 				 inject_faults && i == PDO_OVERRUN_SLOT);
 	}
 
-#if OPENRT64_SOEM_RX_TRACE
+#if OPENRT64_SOEM_RX_TRACE && !OPENRT64_SOEM_WIRE_TRACE
 	openrt64_rx_trace_enable(false);
 #endif
-#if OPENRT64_SOEM_TX_TSC
+#if OPENRT64_SOEM_TX_TSC && !OPENRT64_SOEM_WIRE_TRACE
 	const struct tx_clock_anchor end = sample_tx_clock();
 #endif
 	/* Retain control-plane work outside the measured release grid. */
@@ -868,6 +871,11 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 	*context.slavelist[1].outputs = PDO_SAFE_OUTPUT;
 	const bool recovered = recover_pdo(loop, PDO_RECOVERY_BUDGET_US, name);
 
+#if OPENRT64_SOEM_WIRE_TRACE
+	openrt64_rx_trace_enable(false);
+	const struct tx_clock_anchor end = sample_tx_clock();
+	openrt64_wire_print(name);
+#endif
 #if OPENRT64_SOEM_TX_TSC
 	printk("PDO TX_CLOCK %s read_pair_min_ticks=%llu socket_trace=%u rx_trace=%u\n", name,
 	       (unsigned long long)clock_read_pair, OPENRT64_SOEM_TX_SOCKET, OPENRT64_SOEM_RX_TRACE);

@@ -74,7 +74,7 @@ def replace_once(source, anchor, replacement, filename):
     return source.replace(anchor, replacement, 1)
 
 
-def instrument(filename, source, *, socket_trace=False, no_wait=False, rx_trace=False):
+def instrument(filename, source, *, socket_trace=False, no_wait=False, rx_trace=False, wire_trace=False):
     if filename == "eth_e1000.c" or socket_trace:
         for anchor, addition in INSERT_AFTER[filename]:
             source = replace_once(source, anchor, WITH_ENTRY_MARK.get(anchor, anchor) + addition, filename)
@@ -90,6 +90,12 @@ def instrument(filename, source, *, socket_trace=False, no_wait=False, rx_trace=
     if rx_trace:
         for anchor, replacement in RX_REPLACEMENTS[filename]:
             source = replace_once(source, anchor, replacement, filename)
+    if wire_trace:
+        anchor = '\thexdump(buf, len, "%zd byte(s)", len);\n'
+        source = replace_once(source, anchor,
+                              '\tif (descriptor_stamp) {\n'
+                              '\t\topenrt64_wire_descriptor(buf, len, irq_stamp, descriptor_stamp);\n'
+                              '\t}\n' + anchor, filename)
     return source
 
 
@@ -100,11 +106,13 @@ if __name__ == "__main__":
     parser.add_argument("--socket-trace", action="store_true")
     parser.add_argument("--no-wait", action="store_true")
     parser.add_argument("--rx-trace", action="store_true")
+    parser.add_argument("--wire-trace", action="store_true")
     args = parser.parse_args()
     original, output = args.original, args.output
     try:
         source = instrument(original.name, original.read_text(encoding="utf-8"),
-                            socket_trace=args.socket_trace, no_wait=args.no_wait, rx_trace=args.rx_trace)
+                            socket_trace=args.socket_trace, no_wait=args.no_wait, rx_trace=args.rx_trace,
+                            wire_trace=args.wire_trace)
     except ValueError as error:
         sys.exit(str(error))
     if not output.exists() or output.read_text(encoding="utf-8") != source:

@@ -25,6 +25,8 @@ Pair `--soem-tx-trace` with `--soem-tx-clock tsc` to use the x86 timestamp count
 
 Add `--soem-rx-trace` to the TSC timing build to follow accepted e1000 replies from the receive interrupt to SOEM's AF_PACKET socket read. The `-rx` build uses Zephyr's packet control block to carry timestamps through the socket clone. The runner audits each packet's timestamps with the phase's existing TSC calibration. [Guest receive stages](COMPONENT_LAB.md#guest-e1000-receive-stages)
 
+Add `--soem-wire-trace` to the RX build to capture QEMU loopback frames and guest RX descriptor observations, including replies received after the slot cutoff. Each `-wire` serial log has a `.pcap` capture and a `.fixture.json` sidecar. The runner audits the three files together. Keep their basenames the same when archiving them. [Late reply results](COMPONENT_LAB.md#late-pdo-replies-at-the-guest-descriptor)
+
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 
 Use `--soem-tx-no-wait` to try fail-fast allocation for nonblocking raw packet sends. Add `--soem-tx-pool-test` to a timing run to exercise full transmit buffer and packet pools before the measured phases. Run the pool test with and without the fail-fast option to compare the allocation policies. [Transmit pool exhaustion](COMPONENT_LAB.md#transmit-pool-exhaustion)

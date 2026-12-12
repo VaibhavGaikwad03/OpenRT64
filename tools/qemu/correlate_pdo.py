@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: MIT
 
 import argparse
+from collections import Counter, defaultdict
 from itertools import groupby, pairwise
 import json
 from pathlib import Path
 from statistics import median
+import struct
 
-from ethercat_slave import ALSTAT, FPRD
+from ethercat_slave import ALSTAT, Datagram, FPRD, LRW, PDO_BYTES, PDO_CHANNEL, PDO_CHANNEL_BYTES
 
 
 # The pinned QEMU HPET ticks every 10 ns.
@@ -68,6 +70,30 @@ def read_sidecar(log, extension, default):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
 
+def pcap_frames(path):
+    # This loopback capture contains only Ethernet frames from a short SOEM boot.
+    with path.open("rb") as fp:
+        data = memoryview(fp.read(1024 * 1024 + 1))
+    byte_order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(bytes(data[:4]))
+    if byte_order is None or not 24 <= len(data) <= 1024 * 1024:
+        raise ValueError("Expected a bounded QEMU Ethernet PCAP capture.")
+    major, minor, _, _, snaplen, link_type = struct.unpack_from(byte_order + "HHIIII", data, 4)
+    if (major, minor, link_type) != (2, 4, 1) or not 0 < snaplen <= 65535:
+        raise ValueError("Unexpected PCAP version, link type or snapshot length.")
+    frames = Counter()
+    offset = 24
+    while offset < len(data):
+        if offset + 16 > len(data):
+            raise ValueError("Truncated QEMU PCAP record header.")
+        _, usec, captured, original = struct.unpack_from(byte_order + "IIII", data, offset)
+        start = offset + 16
+        offset = start + captured
+        if not 14 <= captured == original <= snaplen or offset > len(data) or usec >= 1_000_000:
+            raise ValueError("Truncated or invalid QEMU PCAP Ethernet frame.")
+        frames[bytes(data[start:offset])] += 1
+    return frames
+
+
 def tsc_frequency_bounds(rows, slots):
     if len(rows) != 3:
         raise ValueError("Expected three TSC-to-HPET anchors.")
@@ -97,6 +123,119 @@ def tsc_frequency_bounds(rows, slots):
     if not 0 < lower <= upper or (upper - lower) * 100 > lower:
         raise ValueError("TSC frequency intervals disagree or exceed 1% uncertainty.")
     return lower, upper
+
+
+def descriptor_hpet_bounds(tick, anchors, frequency):
+    """Bound a guest TSC observation in guest HPET nanoseconds."""
+    bounds = []
+    for row in anchors[1:]:
+        hpet_ns = int(row["hpet"]) * HPET_TICK_NS
+        left = (tick - int(row["after"])) * NS_PER_SECOND
+        right = (tick - int(row["before"])) * NS_PER_SECOND
+        bounds.append((hpet_ns + min(left // hz for hz in frequency) - HPET_TICK_NS,
+                       hpet_ns + max(-(-right // hz) for hz in frequency) + HPET_TICK_NS))
+    lower, upper = max(lo for lo, _ in bounds), min(hi for _, hi in bounds)
+    if lower > upper:
+        raise ValueError("Guest descriptor clock bounds disagree.")
+    return lower, upper
+
+
+def describe_wire_phase(lines, phase, fixture, frames):
+    counts, = phase_rows(lines, "WIRE_COUNT", phase)
+    records = phase_rows(lines, "WIRE", phase)
+    if counts["overflow"] != "0" or int(counts["count"]) != len(records):
+        raise ValueError(f"Incomplete {phase} guest descriptor log.")
+    slots = slots_for(lines, phase)
+    summary, = phase_rows(lines, "TIMING", phase)
+    cutoff_offset = (int(summary["period_us"]) - int(summary["receive_guard_us"])) * 1000
+    anchors = phase_rows(lines, "TX_ANCHOR", phase)
+    frequency = tsc_frequency_bounds(anchors, slots)
+    begin, end = int(anchors[1]["before"]), int(anchors[2]["after"])
+    observed = defaultdict(list)
+    for row in records:
+        irq, descriptor = int(row["irq"]), int(row["descriptor"])
+        if not begin <= irq <= descriptor <= end:
+            raise ValueError(f"Invalid {phase} guest descriptor timestamp.")
+        observed[tuple(int(row[key]) for key in ("output", "index", "session", "sequence"))].append(row)
+
+    report = Counter()
+    seen_slots = set()
+    late_bounds = []
+    first_output = 0x80 if phase == "fault" else 0x20
+    for row in fixture:
+        slot = row["slot"]
+        if slot in seen_slots or slot not in slots:
+            raise ValueError(f"Unexpected {phase} fixture slot {slot}.")
+        seen_slots.add(slot)
+        try:
+            request = Datagram.parse(bytes.fromhex(row["request_frame"]))
+        except (RuntimeError, struct.error) as error:
+            raise ValueError(f"Invalid {phase} fixture request for slot {slot}.") from error
+        if (request.command != LRW or len(request.data) != PDO_BYTES or request.index != row["index"] or
+                request.data[0] != first_output + slot or not frames[request.frame] or
+                int(slots[slot]["send_ns"]) < 0):
+            raise ValueError(f"Fixture request for {phase} slot {slot} disagrees with guest or QEMU capture.")
+        key = (request.data[0], request.index, *PDO_CHANNEL.unpack_from(request.data)[1:])
+        stamps = observed.pop(key, [])
+        matched = int(slots[slot]["receive_ns"]) >= 0
+        if row["reply_frame"] is None:
+            if row["action"] != "drop" or row["sent_ns"] is not None or stamps or matched:
+                raise ValueError(f"Invalid withheld reply evidence for {phase} slot {slot}.")
+            report["withheld"] += 1
+            continue
+        if row["sent_ns"] is None or row["action"] != "reply":
+            raise ValueError(f"Missing fixture send completion for {phase} slot {slot}.")
+        report["fixture_sent"] += 1
+        reply = bytes.fromhex(row["reply_frame"])
+        if len(reply) != len(request.frame):
+            raise ValueError(f"Invalid reply length for {phase} slot {slot}.")
+        data_start = len(request.frame) - PDO_BYTES - 2
+        reply_data = reply[data_start:-2]
+        wkc = int.from_bytes(reply[-2:], "little")
+        echo = reply_data[PDO_CHANNEL_BYTES + 1:] == request.data[1:PDO_CHANNEL_BYTES]
+        if (reply != request.reply(reply_data, wkc) or reply_data[:PDO_CHANNEL_BYTES] != request.data[:PDO_CHANNEL_BYTES] or
+                len(stamps) > frames[reply] or any(int(s["wkc"]) != wkc or int(s["echo"]) != echo for s in stamps) or
+                (matched and not stamps)):
+            raise ValueError(f"Invalid receive evidence for {phase} slot {slot}.")
+        if frames[reply]:
+            report["qemu_rx"] += 1
+        if not stamps:
+            continue
+        report["guest_descriptor"] += 1
+        report["extra_descriptors"] += len(stamps) - 1
+        report["matched"] += matched
+        cutoff = int(slots[slot]["release_cycles"]) * HPET_TICK_NS + cutoff_offset
+        lower, upper = descriptor_hpet_bounds(min(int(s["descriptor"]) for s in stamps), anchors, frequency)
+        if lower >= cutoff:
+            if matched:
+                raise ValueError(f"Accepted {phase} slot {slot} before its first descriptor was observed.")
+            report["after_cutoff"] += 1
+            late_bounds.append((lower - cutoff, upper - cutoff))
+        elif upper < cutoff:
+            report["before_cutoff"] += 1
+        else:
+            report["cutoff_uncertain"] += 1
+    if observed or any(int(slot["receive_ns"]) >= 0 for i, slot in slots.items() if i not in seen_slots):
+        raise ValueError(f"Unpaired {phase} guest receive evidence.")
+
+    fields = ("fixture_sent", "qemu_rx", "guest_descriptor", "matched", "withheld", "before_cutoff", "after_cutoff",
+              "cutoff_uncertain", "extra_descriptors")
+    print(f"  wire {phase} " + " ".join(f"{field}={report[field]}" for field in fields))
+    if late_bounds:
+        print(f"    descriptor_late_ns={min(lo for lo, _ in late_bounds)}..{max(hi for _, hi in late_bounds)}")
+
+
+def audit_wire(log, lines, *, required=False):
+    capture = log.with_suffix(".pcap")
+    if not (required or capture.exists() or any(line.startswith("PDO WIRE_COUNT ") for line in lines)):
+        return
+    frames = pcap_frames(capture)
+    fixture = read_sidecar(log, ".fixture.json", None)
+    if fixture is None:
+        raise ValueError("Missing fixture sidecar for the QEMU capture.")
+    for phase in ("nominal", "fault"):
+        describe_wire_phase(lines, phase, [row for row in fixture if row["phase"] == phase and row["slot"] is not None],
+                            frames)
 
 
 def checked_tx_marks(marks, boundary, label):
@@ -370,6 +509,7 @@ def analyze(log):
         describe_replies(slots, fixture)
         describe_slot(slots, fixture, bounds, counters)
         describe_recovery(lines, phase, phase_wire, bounds, counters)
+    audit_wire(log, lines)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,7 @@ option(OPENRT64_SOEM_TX_SOCKET "Trace packet allocation and copy before e1000 tr
 option(OPENRT64_SOEM_TX_NO_WAIT "Use fail-fast allocation for nonblocking raw packet sends" OFF)
 option(OPENRT64_SOEM_TX_POOL_TEST "Exhaust the transmit pools in the QEMU timing guest" OFF)
 option(OPENRT64_SOEM_RX_TRACE "Trace e1000 receive stages in the QEMU timing guest" OFF)
+option(OPENRT64_SOEM_WIRE_TRACE "Record scheduled PDOs at the guest receive descriptor" OFF)
 set(OPENRT64_SOEM_PERIOD_US 1000 CACHE STRING "Scheduled PDO period in microseconds")
 if(OPENRT64_SOEM_TX_TSC AND NOT OPENRT64_SOEM_TX_TRACE)
   message(FATAL_ERROR "TSC checkpoints require the e1000 transmit trace")
@@ -78,6 +79,9 @@ if(OPENRT64_SOEM_RX_TRACE AND (NOT OPENRT64_SOEM_TX_TSC OR NOT CONFIG_NET_SOCKET
    NOT CONFIG_NET_TC_RX_COUNT EQUAL 1 OR CONFIG_NET_TC_RX_SKIP_FOR_HIGH_PRIO))
   message(FATAL_ERROR "Receive tracing requires TSC, AF_PACKET, one RX worker and a 40-byte packet control block")
 endif()
+if(OPENRT64_SOEM_WIRE_TRACE AND NOT OPENRT64_SOEM_RX_TRACE)
+  message(FATAL_ERROR "Wire tracing requires e1000 receive tracing")
+endif()
 target_compile_definitions(app PRIVATE
   OPENRT64_SOEM_TIMING=$<BOOL:${OPENRT64_SOEM_TIMING}>
   OPENRT64_SOEM_SPIN_RELEASE=$<BOOL:${OPENRT64_SOEM_SPIN_RELEASE}>
@@ -88,6 +92,7 @@ target_compile_definitions(app PRIVATE
   OPENRT64_SOEM_TX_NO_WAIT=$<BOOL:${OPENRT64_SOEM_TX_NO_WAIT}>
   OPENRT64_SOEM_TX_POOL_TEST=$<BOOL:${OPENRT64_SOEM_TX_POOL_TEST}>
   OPENRT64_SOEM_RX_TRACE=$<BOOL:${OPENRT64_SOEM_RX_TRACE}>
+  OPENRT64_SOEM_WIRE_TRACE=$<BOOL:${OPENRT64_SOEM_WIRE_TRACE}>
   OPENRT64_SOEM_PERIOD_US=${OPENRT64_SOEM_PERIOD_US}
 )
 target_compile_options(app PRIVATE -Wall -Wextra -Werror)
@@ -102,7 +107,11 @@ if(OPENRT64_SOEM_TX_TRACE)
   endif()
   if(OPENRT64_SOEM_RX_TRACE)
     target_compile_definitions(drivers__ethernet PRIVATE OPENRT64_SOEM_TX_TSC=1)
-    add_tx_trace_source(drivers__ethernet drivers/ethernet/eth_e1000.c --rx-trace)
+    set(driver_trace_options --rx-trace)
+    if(OPENRT64_SOEM_WIRE_TRACE)
+      list(APPEND driver_trace_options --wire-trace)
+    endif()
+    add_tx_trace_source(drivers__ethernet drivers/ethernet/eth_e1000.c ${driver_trace_options})
     add_tx_trace_source(subsys__net__ip subsys/net/ip/net_core.c --rx-trace)
     add_tx_trace_source(subsys__net subsys/net/lib/sockets/sockets_packet.c --rx-trace)
   else()

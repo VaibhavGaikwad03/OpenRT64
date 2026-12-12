@@ -623,6 +623,27 @@ The total is a per-packet median. The interval before guest interrupt entry can 
 
 The six 100 µs boots recorded no matching replies in either phase. Each mode delivered 0/192 fresh nominal samples. Across both periods, all 12 WHPX boots passed safe-output recovery and the analyzer checked 1,536 slots and 24 TSC calibrations. A separate 1 ms TCG boot delivered 64/64 nominal samples and missed the jitter target. Two uninstrumented SOEM functional boots and the default raw Ethernet regression passed. Captures and audits are under `logs/soem-e1000-receive`.
 
+#### Late PDO replies at the guest descriptor
+
+The `--soem-wire-trace` build records scheduled PDOs in the e1000 ISR after the driver observes a completed receive descriptor and before it allocates a Zephyr packet. Recording continues through safe-output recovery. The guest buffers up to 128 observations per phase and writes them to the serial log outside the release grid. This capture follows late replies without extending the cyclic socket poll or changing the send cutoff.
+
+QEMU's `filter-dump` captures raw frames at the loopback network backend. The fixture sidecar supplies the expected request and reply bytes for each slot. The audit verifies the QEMU captures against those bytes and joins guest descriptor observations by output slot, datagram index, boot identifier and sequence. It checks the working counter and echoed identity and rejects missing evidence for socket matches. It projects guest descriptor timestamps onto the HPET grid using the bounds from adjacent TSC calibration anchors. Uncertainty across the cutoff is reported separately. The PCAP timestamps are unused. [QEMU network options](https://www.qemu.org/docs/master/system/invocation.html#network-options)
+
+```powershell
+$qemu = '.\build\lab\acrn-gate\qemu-11.1.0\qemu-system-x86_64.exe'
+$common = @('--target', 'soem-timing', '--soem-qemu', $qemu, '--soem-accel', 'whpx', '--soem-transport', 'udp')
+$probes = @('--soem-tx-no-wait', '--soem-tx-trace', '--soem-tx-clock', 'tsc', '--soem-rx-trace', '--soem-wire-trace')
+& $py .\tools\qemu\run.py @common @probes --soem-whpx-irqchip off --repeat 2
+& $py .\tools\qemu\run.py @common @probes --soem-whpx-irqchip off --soem-period-us 100 --repeat 4
+& $py .\tools\qemu\run.py @common @probes --soem-whpx-irqchip on --soem-period-us 100 --repeat 4
+```
+
+On 12 December 2026, all ten WHPX boots captured both phases and verified safe-output recovery. The audit checked 1,280 slots across the two periods. At 100 µs, the fixture sent 12 nominal and 15 fault-phase replies over eight boots. All 27 appeared in the QEMU capture and at the guest descriptor. Each descriptor was observed after the 80 µs cutoff. Across the observed replies, the bounded lateness ranged from 79.4 to 539.0 µs. None was matched by SOEM before cutoff.
+
+The two 1 ms control boots recorded 85 fixture replies in both QEMU and guest descriptor traces. Of those, 83 descriptors were observed before cutoff and two after it. The socket matched 79, leaving four with an on-time descriptor observation and no socket match. The fixture intentionally withheld two additional replies. The release and recovery logic inhibited subsequent active outputs after repeated misses, so the reply counts cover requests the fixture actually received.
+
+The packet dump adds file I/O, and the driver probe adds work in the ISR. Both can affect the measured timing. These results establish when the guest observed a completed descriptor under instrumentation. The QEMU backend capture does not measure emulated descriptor writeback or interrupt assertion. A separate 100 µs boot passed the integrated audit and recorded three more late replies. Two functional SOEM boots and the default raw Ethernet regression passed. Captures and the audit are under `logs/soem-wire-trace`.
+
 #### Timing stages under Windows CPU load
 
 ```powershell

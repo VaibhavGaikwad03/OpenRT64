@@ -80,6 +80,78 @@ void openrt64_rx_copy_stamps(struct net_pkt *pkt, const void *buffer)
 }
 #endif
 
+#if OPENRT64_SOEM_WIRE_TRACE
+enum {
+	WIRE_DATA = ETH_HEADERSIZE + sizeof(ec_comt),
+	WIRE_SESSION = 1,
+	WIRE_SEQUENCE = WIRE_SESSION + sizeof(uint64_t),
+	WIRE_CHANNEL_BYTES = WIRE_SEQUENCE + sizeof(uint64_t),
+	WIRE_WKC = WIRE_DATA + 2 * WIRE_CHANNEL_BYTES,
+};
+
+struct wire_descriptor {
+	uint64_t session, sequence, irq, descriptor;
+	uint16_t wkc;
+	uint8_t output, index;
+	bool echo;
+};
+
+static struct wire_descriptor wire_descriptors[128];
+static unsigned int wire_count, wire_overflow, wire_end_output;
+static uint8_t wire_first_output;
+
+void openrt64_wire_start(uint8_t first_output, unsigned int slots)
+{
+	wire_count = 0;
+	wire_overflow = 0;
+	wire_first_output = first_output;
+	wire_end_output = first_output + slots;
+}
+
+void openrt64_wire_descriptor(const uint8_t *frame, size_t length, uint64_t irq, uint64_t descriptor)
+{
+	if (length < WIRE_WKC + EC_WKCSIZE ||
+	    sys_get_be16(frame + offsetof(ec_etherheadert, etype)) != ETH_P_ECAT) {
+		return;
+	}
+	const uint8_t *datagram = frame + ETH_HEADERSIZE;
+	const uint8_t *data = frame + WIRE_DATA;
+	if (datagram[offsetof(ec_comt, command)] != EC_CMD_LRW ||
+	    sys_get_le16(datagram + offsetof(ec_comt, dlength)) != 2 * WIRE_CHANNEL_BYTES ||
+	    data[0] < wire_first_output || data[0] >= wire_end_output) {
+		return;
+	}
+	if (wire_count == ARRAY_SIZE(wire_descriptors)) {
+		++wire_overflow;
+		return;
+	}
+	wire_descriptors[wire_count++] = (struct wire_descriptor) {
+		.session = sys_get_le64(data + WIRE_SESSION),
+		.sequence = sys_get_le64(data + WIRE_SEQUENCE),
+		.irq = irq,
+		.descriptor = descriptor,
+		.wkc = sys_get_le16(frame + WIRE_WKC),
+		.output = data[0],
+		.index = datagram[offsetof(ec_comt, index)],
+		.echo = memcmp(data + WIRE_SESSION, data + WIRE_CHANNEL_BYTES + WIRE_SESSION,
+			       WIRE_CHANNEL_BYTES - WIRE_SESSION) == 0,
+	};
+}
+
+void openrt64_wire_print(const char *phase)
+{
+	printk("PDO WIRE_COUNT %s count=%u overflow=%u\n", phase, wire_count, wire_overflow);
+	for (unsigned int i = 0; i < wire_count; ++i) {
+		const struct wire_descriptor *row = &wire_descriptors[i];
+		printk("PDO WIRE %s output=%u index=%u session=%llu sequence=%llu wkc=%u echo=%u "
+		       "irq=%llu descriptor=%llu\n", phase, (unsigned int)row->output, (unsigned int)row->index,
+		       (unsigned long long)row->session, (unsigned long long)row->sequence,
+		       (unsigned int)row->wkc, (unsigned int)row->echo, (unsigned long long)row->irq,
+		       (unsigned long long)row->descriptor);
+	}
+}
+#endif
+
 static struct sockaddr_ll packet_address(int ifindex)
 {
 	return (struct sockaddr_ll) {

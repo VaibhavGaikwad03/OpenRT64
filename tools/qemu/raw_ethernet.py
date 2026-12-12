@@ -91,7 +91,8 @@ def next_transaction(peer, previous, used_indices, retry_reply=None):
         return request
 
 
-def exchange_soem(peer, *, timing=False, warmup=False, pool_test=False, fixture_log=None, previous_boot_prime=None):
+def exchange_soem(peer, *, timing=False, warmup=False, pool_test=False, fixture_log=None, previous_boot_prime=None,
+                  wire_trace=False):
     first = receive_request(peer)
     used_indices = {first[17]}
     reply = status_reply(first, 2, 1)
@@ -115,9 +116,9 @@ def exchange_soem(peer, *, timing=False, warmup=False, pool_test=False, fixture_
             if pool_test:
                 previous = exchange_tx_pool_probe(peer, slave, previous)
             previous = exchange_pdo_timing(peer, slave, previous, fixture_trace,
-                                           inject_faults=False, warmup=warmup)
+                                           inject_faults=False, warmup=warmup, wire_trace=wire_trace)
             previous = exchange_pdo_timing(peer, slave, previous, fixture_trace,
-                                           inject_faults=True, warmup=warmup)
+                                           inject_faults=True, warmup=warmup, wire_trace=wire_trace)
         else:
             previous = exchange_pdo_reuse_holdoff(peer, slave, previous)
             previous = exchange_pdo_socket_reopen(peer, slave, previous)
@@ -438,7 +439,8 @@ def exchange_pdo_outage(peer, slave, previous, first, resumed, *, block_outputs=
     raise RuntimeError(f"PDO outage exchange stopped after {cycle} cycles.")
 
 
-def trace_timing_frame(peer, trace, phase, request, received_ns, *, slot=None, reply=None, action="reply"):
+def trace_timing_frame(peer, trace, phase, request, received_ns, *, slot=None, reply=None, action="reply",
+                       wire_trace=False):
     row = {
         "phase": phase, "slot": slot, "index": request.index, "command": request.command,
         "register": request.register, "received_ns": received_ns, "action": action,
@@ -449,9 +451,12 @@ def trace_timing_frame(peer, trace, phase, request, received_ns, *, slot=None, r
         row["send_ns"] = time.perf_counter_ns()
         send_frame(peer, reply)
         row["sent_ns"] = time.perf_counter_ns()
+    if wire_trace:
+        row["request_frame"] = request.frame.hex()
+        row["reply_frame"] = reply.hex() if reply is not None else None
 
 
-def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, warmup):
+def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, warmup, wire_trace=False):
     first = 0x80 if inject_faults else 0x20
     phase = "fault" if inject_faults else "nominal"
     previous_slot = -1
@@ -505,14 +510,16 @@ def exchange_pdo_timing(peer, slave, previous, fixture_trace, *, inject_faults, 
         exchanges += 1
         if inject_faults and slot == 6:
             dropped += 1
-            trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, action="drop")
+            trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, action="drop",
+                               wire_trace=wire_trace)
             continue
         if inject_faults and slot == 4:
             low_wkc += 1
             reply = request.reply(pdo_with_input_value(data, 0xe1), 2)
         else:
             reply = request.reply(data, 3)
-        trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, reply=reply)
+        trace_timing_frame(peer, fixture_trace, phase, request, received_ns, slot=slot, reply=reply,
+                           wire_trace=wire_trace)
     raise RuntimeError(f"Scheduled PDO phase {phase} did not complete.")
 
 
@@ -535,7 +542,8 @@ def expect_empty_scan(peer, previous):
     raise RuntimeError("The no-slave scan never reached its discovery read.")
 
 
-def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None, accelerator="tcg", transport="tcp"):
+def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None, accelerator="tcg", transport="tcp",
+                 pcap=None):
     udp = transport == "udp"
     with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as endpoint, log.open("wb") as serial:
         endpoint.bind(("127.0.0.1", 0))
@@ -548,6 +556,9 @@ def run_ethernet(cmd, log, pass_status, exchange, marker, *, thread_log=None, ac
             endpoint.listen(1)
             backend = f"socket,id=wire,connect=127.0.0.1:{port}"
         cmd = [*cmd, "-netdev", backend, "-device", "e1000,netdev=wire"]
+        if pcap is not None:
+            filename = str(pcap).replace(",", ",,")
+            cmd.extend(("-object", f"filter-dump,id=pdo-capture,netdev=wire,file={filename},maxlen=1518"))
         if thread_log is not None:
             cmd.extend(("-name", "debug-threads=on"))
         with subprocess.Popen(cmd, stdout=serial, stderr=subprocess.STDOUT) as process:

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from control import run_control
-from correlate_pdo import describe_tx_stages, slots_for
+from correlate_pdo import audit_wire, describe_tx_stages, slots_for
 from raw_ethernet import exchange_raw, exchange_soem, run_ethernet
 
 
@@ -213,6 +213,8 @@ def main():
                         help="exhaust transmit buffers and packet objects before the scheduling phases")
     parser.add_argument("--soem-rx-trace", action="store_true",
                         help="trace e1000 interrupt, RX worker and delivery to the SOEM socket")
+    parser.add_argument("--soem-wire-trace", action="store_true",
+                        help="capture QEMU frames and late guest e1000 descriptor observations")
     args = parser.parse_args()
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
@@ -246,6 +248,8 @@ def main():
         parser.error("--soem-tx-socket requires --soem-tx-clock tsc")
     if args.soem_rx_trace and not tx_tsc:
         parser.error("--soem-rx-trace requires --soem-tx-trace and --soem-tx-clock tsc")
+    if args.soem_wire_trace and not args.soem_rx_trace:
+        parser.error("--soem-wire-trace requires --soem-rx-trace")
     if args.soem_tx_no_wait and args.target not in ("soem", "soem-timing"):
         parser.error("--soem-tx-no-wait applies to --target soem or soem-timing")
     if args.soem_tx_pool_test and args.target != "soem-timing":
@@ -304,6 +308,8 @@ def main():
             name += "-pool"
         if args.soem_rx_trace:
             name += "-rx"
+        if args.soem_wire_trace:
+            name += "-wire"
         build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
                       f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
                       f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
@@ -314,6 +320,7 @@ def main():
                       f"-DOPENRT64_SOEM_TX_NO_WAIT={'ON' if args.soem_tx_no_wait else 'OFF'}",
                       f"-DOPENRT64_SOEM_TX_POOL_TEST={'ON' if args.soem_tx_pool_test else 'OFF'}",
                       f"-DOPENRT64_SOEM_RX_TRACE={'ON' if args.soem_rx_trace else 'OFF'}",
+                      f"-DOPENRT64_SOEM_WIRE_TRACE={'ON' if args.soem_wire_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
         if fast:
             build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")
@@ -343,20 +350,23 @@ def main():
             marker = "OPENRT64 SOEM TIMING CAPTURED" if timing else "OPENRT64 SOEM PASS"
             log = logs / f"{log_name}-{index:02}.log"
             fixture_log = thread_log = None
-            if args.soem_host_trace:
+            pcap = log.with_suffix(".pcap") if args.soem_wire_trace else None
+            if args.soem_host_trace or args.soem_wire_trace:
                 fixture_log = log.with_suffix(".fixture.json")
+            if args.soem_host_trace:
                 thread_log = log.with_suffix(".threads.json")
             try:
-                if args.soem_host_trace:
-                    for output in (log, fixture_log, thread_log):
+                if fixture_log is not None:
+                    for output in filter(None, (log, fixture_log, thread_log, pcap)):
                         output.unlink(missing_ok=True)
                 with cpu_load(args.soem_load_workers):
                     startup_prime = run_ethernet(
                         command, log, QEMU_PASS_STATUS,
                         partial(exchange_soem, timing=timing, warmup=args.soem_warmup,
                                 pool_test=args.soem_tx_pool_test, fixture_log=fixture_log,
-                                previous_boot_prime=previous_boot_prime), marker, thread_log=thread_log,
-                        accelerator=args.soem_accel, transport=args.soem_transport or "tcp")
+                                previous_boot_prime=previous_boot_prime, wire_trace=args.soem_wire_trace),
+                        marker, thread_log=thread_log, accelerator=args.soem_accel,
+                        transport=args.soem_transport or "tcp", pcap=pcap)
                     if not timing:
                         previous_boot_prime = startup_prime
                 if tx_tsc:
@@ -367,6 +377,11 @@ def main():
                                                require_socket=args.soem_tx_socket, require_rx=args.soem_rx_trace)
                     except (KeyError, ValueError) as error:
                         raise RuntimeError(f"Invalid TSC timing trace for {phase}: {error}") from error
+                    if args.soem_wire_trace:
+                        try:
+                            audit_wire(log, lines, required=True)
+                        except (KeyError, ValueError) as error:
+                            raise RuntimeError(f"Invalid QEMU PDO capture: {error}") from error
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 if not timing:
                     raise
