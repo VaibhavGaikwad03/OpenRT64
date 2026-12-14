@@ -173,6 +173,17 @@ Verified on 1 December 2026 on the Windows 11 Pro i5-14400 host described in [HA
 
 The build output is in `build\lab\logs\clean-build-and-run.log`. The Windows build emits the expected upstream empty-segment warnings when splitting the multiboot image. The stock sample also emits Zephyr's test-only random-generator warning. Separate `dtc` validation was unavailable on this host. Zephyr generated the device tree and both images built and booted. The periodic guest uses a 100 µs trace resolution and QEMU virtual time. It establishes release and scheduler behavior in the emulator. Physical jitter, TSC-deadline delivery, firmware stalls and physical core ownership remain unmeasured.
 
+### Audit existing periodic captures
+
+With the lab Python and logs already available, replay both periodic profiles from PowerShell.
+
+```powershell
+$logs = Get-ChildItem (Join-Path $lab 'logs') -Filter 'periodic-*.log'
+& $py .\tools\qemu\audit_periodic.py $logs.FullName
+```
+
+Use one serial file per boot. The auditor prints the trace resolution, observed start error, maximum release-to-completion time, and early, late, and skipped slot indexes for each phase. It returns 0 for a passing schedule, 1 for a valid trace that fails the workload expectations, and 2 for missing or inconsistent capture data. The default `run.py` periodic targets apply the same audit on each new capture. [Offline replay results](COMPONENT_LAB.md#offline-periodic-trace-audit)
+
 ## Licence evidence
 
 The lab source and scripts are MIT. The runtime uses Apache-2.0 Zephyr and SDK-provided Picolibc, which carries file-level permissive notices. QEMU uses GPLv2 with component-specific terms. The SDK bundles GNU tools with their own notices, and the GCC Runtime Library Exception applies where the licensed runtime files specify it. The setup downloads dependencies separately and preserves their upstream files. [Zephyr terms](https://github.com/zephyrproject-rtos/zephyr/blob/v4.4.1/LICENSE) · [Picolibc notices](https://github.com/picolibc/picolibc/blob/main/COPYING.picolibc) · [QEMU terms](https://github.com/qemu/qemu/blob/master/COPYING) · [GCC runtime exception](https://www.gnu.org/licenses/gcc-exception-3.1.html)

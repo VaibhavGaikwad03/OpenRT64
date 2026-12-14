@@ -26,6 +26,14 @@ The watchdog is a Zephyr timer-based component for one vCPU. It can detect missi
 
 A clean build passed all nine cases on five boots of each profile. A separate audit checked the absolute release grids and deadline classifications for all 480 records. Maximum observed nominal start delay was zero guest ticks at 1 ms and one guest tick at 100 µs. Nested Xen had misses at 1 ms. The [Xen test report](WINDOWS_HOSTED_LAB.md) gives those results.
 
+### Offline periodic trace audit
+
+The [periodic trace auditor](../tools/qemu/audit_periodic.py) uses each phase's first release and declared period to recompute the release grid. It checks record order and timestamps and recalculates early, skipped, and late slots before comparing the printed totals. A finish exactly at the deadline counts as complete. The nominal phase requires zero timing faults, and the injected fault phase requires one late completion at slot 4 and skips at slots 5 and 6. The QEMU runner now requires this audit in addition to the guest's normal pass markers and exit status.
+
+On 14 December 2026 the audit replayed 480 slot records in ten archived logs, five boots at each profile. Every nominal phase completed its 24 slots and every fault phase showed the expected late completion and two skips. The largest nominal start error was zero recorded ticks at 1 ms and one tick at 100 µs. Their trace resolutions are 100 µs and 10 µs respectively. The evidence covers the recorded guest schedule. The physical jitter thresholds require higher-resolution target measurements.
+
+Twelve malformed capture controls were rejected, including missing and duplicate rows, inconsistent counts, a drifted release grid, and a wrong completion label. Internally consistent early and late nominal captures reported timing failures. A completion exactly at the deadline passed. Eight offline runner cases exercised recorded output, including rejection of a swapped profile, a misleading pass marker, and an incorrect process exit. See `logs/dec14-periodic-audit-replay.txt` and `logs/dec14-periodic-audit-checks.txt` in the lab directory.
+
 ## Windows diagnostics and C/C++ SDK
 
 ```powershell
@@ -110,6 +118,18 @@ On 14 December 2026 the baseline and six-worker runs passed on the Windows 11 i7
 | Six CPU workers | 93.33 s | 10,240 | 1.044 / 40.765 / 143.413 ms | 40 | 40 |
 
 The server audited all 35,244 requests across the two runs and saw zero duplicates. It observed zero writes that had expired before admission. With six workers, the highest observed read latency after the server resumed was 49.351 ms, and the highest readback latency across a new epoch was 41.396 ms. Logs in the lab directory are `logs/dec14-sdk-soak-baseline.txt`, `logs/dec14-sdk-soak-loaded.txt` and `logs/dec14-sdk-soak-regression.txt`.
+
+#### Native Windows command recovery after process exit
+
+```powershell
+python .\tools\sdk\restart_commands.py --repeat 20
+```
+
+The native harness keeps a named mapping open while forcibly terminating either endpoint. It tests server exit after dequeue but before applying a write, after applying a write with no reply, and after publishing a reply the client has yet to read. The surviving client sees an unconfirmed result after the replacement server starts. It reconnects and reads the replacement server's 100 ms startup default. In the unread-reply case, the first new read deliberately reuses the old sequence and opcode. The old reply would report 250 ms.
+
+The client exit case leaves an acknowledged 250 ms write unread and keeps the server alive. The replacement client opens a fresh epoch and reads back the applied 250 ms setting. All four cases leave eight stale writes queued at the point of exit. The server audits new requests for order, duplicates and old sequences, and its request count must match the completed exchanges.
+
+On 14 December 2026, 20 repetitions of each case passed in 28.28 seconds. Across 80 forced exits, the peers fenced 640 queued writes and 40 unread replies and confirmed 6,400 recovery reads. Two controls built in temporary copies failed at the expected assertions when server startup left the old epoch active or the new client admitted stale replies. The native C/C++ SDK regression also ran. The harness uses a synthetic SDK server and a Windows named mapping. Live Windows guest BAR2 recovery remains pending. Evidence is in `logs/dec14-sdk-process-restarts*.txt` under the lab directory.
 
 ### Windows IVSHMEM driver preflight
 

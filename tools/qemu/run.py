@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from audit_periodic import audit_periodic, describe_periodic
 from control import run_console, run_control
 from correlate_pdo import audit_wire, describe_tx_stages, slots_for
 from raw_ethernet import exchange_raw, exchange_soem, run_ethernet
@@ -111,7 +112,7 @@ def guest_command(images, cpu_count, *, rdrand=False, qemu=QEMU_BINARY, accelera
     ]
 
 
-def run_guest(images, log, smoke):
+def run_guest(images, log, smoke, *, period_us=None):
     cmd = guest_command(images, "2" if smoke else "1")
     if not smoke:
         cmd.extend(("-icount", "shift=5,align=off,sleep=off", "-rtc", "clock=vm"))
@@ -138,8 +139,14 @@ def run_guest(images, log, smoke):
         passed = "*** Booting Zephyr OS build" in output and "Hello World!" in output
     else:
         lines = output.splitlines()
+        try:
+            audit = audit_periodic(lines, expected_period_us=period_us)
+        except ValueError as error:
+            raise RuntimeError(f"Invalid periodic capture in {log}. {error}") from error
+        print(*describe_periodic(audit), sep="\n", flush=True)
         passed = process.returncode == QEMU_PASS_STATUS and lines.count("OPENRT64 RESULT PASS") == 1
         passed = passed and all(lines.count(f"OPENRT64 PASS {name}") == 1 for name in TEST_NAMES)
+        passed = passed and audit.passed
     if not passed:
         raise RuntimeError(f"Unexpected guest result (QEMU exit {process.returncode}). See {log}")
     print(f"Saved serial log to {log}", flush=True)
@@ -307,13 +314,13 @@ def main():
     if args.target in ("all", "periodic"):
         images = build(ROOT / "rtos" / "periodic", LAB / "periodic", args.clean)
         for index in range(1, args.repeat + 1):
-            run_guest(images, logs / f"periodic-{index:02}.log", smoke=False)
+            run_guest(images, logs / f"periodic-{index:02}.log", smoke=False, period_us=1000)
     if args.target in ("all", "fast"):
         app = ROOT / "rtos" / "periodic"
         images = build(app, LAB / "periodic-fast", args.clean,
                        ("-DOPENRT64_PERIOD_US=100", "-DEXTRA_CONF_FILE=advanced.conf"))
         for index in range(1, args.repeat + 1):
-            run_guest(images, logs / f"periodic-fast-{index:02}.log", smoke=False)
+            run_guest(images, logs / f"periodic-fast-{index:02}.log", smoke=False, period_us=100)
     if args.target in ("all", "control"):
         images = build(ROOT / "rtos" / "control", LAB / "control", args.clean)
         cmd = guest_command(images, "1")

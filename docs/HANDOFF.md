@@ -1,6 +1,6 @@
 # OpenRT64 development handoff
 
-Handoff updated on 14 December 2026 after the native Windows C/C++ command soak. The original baseline tests ran on 1 December 2026. The linked reports hold the detailed evidence and reproduction instructions.
+Handoff updated on 14 December 2026 after the native Windows SDK process-restart tests and archived Zephyr periodic trace audit. The original baseline tests ran on 1 December 2026. The linked reports hold the detailed evidence and reproduction instructions.
 
 ## Goal and constraints
 
@@ -21,6 +21,10 @@ Develop from the installed Windows system using existing hardware, free tools an
 The native QEMU timing results use emulator time. Physical whole-core ownership, interrupt routing, IOMMU and Realtek NIC isolation, an independent watchdog, Windows 11 guest security and image reuse, and physical worst-case latency are unqualified. GitHub Actions is an untested remote ACRN preflight candidate. VMware nesting, internal-disk ACRN boot and the other options are covered in the [Windows-hosted alternatives report](WINDOWS_HOSTED_LAB.md).
 
 For a native-only SDK check, run `tools/sdk/soak_commands.py`. The baseline and six-worker runs verified 35,244 requests without duplicates and 132 readbacks after lost write acknowledgments. The loaded ordinary-command p99 was 40.765 ms over a local Windows mapping. [Native Windows SDK soak](COMPONENT_LAB.md#native-windows-command-soak-under-cpu-load)
+
+Run `tools/sdk/restart_commands.py --repeat 20` to reproduce 80 forced endpoint exits over a local Windows mapping. It checks ambiguous in-flight commands, old queues and reply reuse with a fresh epoch. A surviving server retains the setting when the client is replaced. A replacement server starts with its default. [Native Windows process recovery](COMPONENT_LAB.md#native-windows-command-recovery-after-process-exit)
+
+Use `tools/qemu/audit_periodic.py` to check existing 1 ms and 100 µs periodic capture files without booting a guest. The audit is also a pass criterion in the periodic runner. It verified both phases in all ten archived boots. [Offline periodic trace audit](COMPONENT_LAB.md#offline-periodic-trace-audit)
 
 ## Reproduce the baseline
 
