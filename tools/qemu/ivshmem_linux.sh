@@ -8,7 +8,7 @@ runs=${2:?number of guest boots required}
 work=$(mktemp -d)
 
 gcc -std=c17 -O2 -Wall -Wextra -Werror -I"$input/include" \
-    "$input/ivshmem_peer.c" "$input/channel.c" "$input/ring.c" "$input/wire.c" -o "$work/peer"
+    "$input/ivshmem_peer.c" "$input/channel.c" "$input/command.c" "$input/ring.c" "$input/wire.c" -o "$work/peer"
 qemu-system-x86_64 --version
 
 guest_pid=

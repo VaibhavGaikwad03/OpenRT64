@@ -946,6 +946,26 @@ static bool measure_pdo_phase(struct pdo_loop *loop, bool inject_faults)
 		       (unsigned long long)rx[OPENRT64_RX_HANDOFF], (unsigned long long)rx[OPENRT64_RX_WORKER],
 		       (unsigned long long)rx[OPENRT64_RX_SOCKET_QUEUE], (unsigned long long)nic->rx_read);
 #endif
+#if OPENRT64_SOEM_RX_POLL_TRACE
+		const struct pdo_rx_poll *poll = &nic->poll;
+		const char *const outcomes[] = {
+			[PDO_POLL_NO_WAIT] = "no_wait",
+			[PDO_POLL_DEADLINE] = "deadline",
+			[PDO_POLL_SELECT_STOP] = "select_stop",
+			[PDO_POLL_SOCKET_ERROR] = "socket_error",
+			[PDO_POLL_EXPIRED] = "expired",
+			[PDO_POLL_MATCHED] = "matched",
+			[PDO_POLL_FRAME_BUDGET] = "frame_budget",
+		};
+		printk("PDO RX_POLL %s slot=%u send_return=%llu enter=%llu first_call=%llu last_call=%llu "
+		       "last_return=%llu leave=%llu deadline_us=%lld initial_us=%lld waits=%u "
+		       "calls=%u empty=%u rejected=%u outcome=%s\n", name, i,
+		       (unsigned long long)nic->tsc_send_end, (unsigned long long)poll->enter,
+		       (unsigned long long)poll->first_call, (unsigned long long)poll->last_call,
+		       (unsigned long long)poll->last_return, (unsigned long long)poll->leave,
+		       (long long)poll->deadline_us, (long long)poll->initial_us, poll->waits,
+		       poll->calls, poll->empty, poll->rejected, outcomes[poll->outcome]);
+#endif
 		fresh += entry->fresh;
 		late += expired;
 		skipped += entry->action == PDO_SKIPPED;

@@ -97,9 +97,32 @@ Add `--soem-rx-path-trace` to a wire trace to follow each observed PDO descripto
 
 The build and logs add `-rx-path`. Keep the same wire sidecars for offline replay. `correlate_pdo.py` prints an `rx_path_miss` line for each unmatched slot whose first descriptor was definitely before cutoff, including the last checkpoint before cutoff, the terminal outcome and which wait consumed the reply. The queue checkpoint is just before the FIFO put. [Guest receive paths for unmatched PDO replies](COMPONENT_LAB.md#guest-receive-paths-for-unmatched-pdo-replies)
 
+Add `--soem-rx-poll-trace` to that command to also record when the cyclic SOEM wait entered and left, its effective deadline and initial HPET budget, and the first and last nonblocking socket calls. The build and logs add `-rx-poll`. The audit prints per-phase wait outcomes and an `rx_poll_miss` line for each unmatched reply whose descriptor was observed before cutoff. The line relates the queue checkpoint to the socket calls and uses the trace's TSC-to-HPET bounds for deadline comparisons. Repeat with `--soem-whpx-irqchip on` and `--soem-period-us 100` to compare configurations. Keep the same sidecars for replay. [SOEM receive polling results](COMPONENT_LAB.md#soem-receive-polling-and-remaining-slot-budget)
+
 Add `--soem-tx-socket` to the TSC build to measure packet allocation and copying inside Zephyr's AF_PACKET path. The `-tx-tsc-socket` build adds four checkpoints using a build-local copy of Zephyr's network context source. [Packet socket transmit stages](COMPONENT_LAB.md#packet-socket-transmit-stages)
 
 Use `--soem-tx-no-wait` to try fail-fast allocation for nonblocking raw packet sends. Add `--soem-tx-pool-test` to a timing run to exercise full transmit buffer and packet pools before the measured phases. Run the pool test with and without the fail-fast option to compare the allocation policies. [Transmit pool exhaustion](COMPONENT_LAB.md#transmit-pool-exhaustion)
+
+## Windows-to-Zephyr control console
+
+After lab setup, start a disposable Zephyr control guest from PowerShell.
+
+```powershell
+$lab = if ($env:OPENRT64_LAB_DIR) { $env:OPENRT64_LAB_DIR } else { '.\build\lab' }
+$py = Join-Path $lab 'venv\Scripts\python.exe'
+& $py .\tools\qemu\run.py --target control --control-console
+```
+
+The console connects over the loopback COM2 lab link. Use `status` to read the guest tick rate and 1 ms release counter, `get-period` to read the telemetry period, and `get-count` to read its sample counter. `set-period MS` accepts whole milliseconds from 10 to 1000. Settings persist for the current guest. Each new demo starts at 100 ms. `exit`, end of input, and Ctrl+C close the guest. The guest log is `logs/control-console.log`.
+
+For scripted use, pipe one command per line. Invalid input ends a scripted session with an error. A lost or invalid write acknowledgment ends the session with an unknown outcome. Each write is submitted once.
+
+```powershell
+@('status', 'get-period', 'set-period 250', 'get-period', 'get-count', 'exit') |
+  & $py .\tools\qemu\run.py --target control --control-console
+```
+
+[Live console test](COMPONENT_LAB.md#windows-control-console) and [signed-driver guest qualification](COMPONENT_LAB.md#windows-guest-qualification).
 
 ## Live IVSHMEM control lab
 

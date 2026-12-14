@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "ivshmem_peer.h"
+#include <openrt64/command.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,8 +62,10 @@ int run_ivshmem_telemetry_command(struct openrt64_channel *channel, uint8_t opco
 {
 	const bool writing = opcode == OPENRT64_SET_TELEMETRY_PERIOD;
 	const bool reading_count = opcode == OPENRT64_TELEMETRY_COUNT;
-	const bool valid_period = value >= OPENRT64_TELEMETRY_MIN_MS && value <= OPENRT64_TELEMETRY_MAX_MS;
-	if (writing ? !valid_period : (value != 0U || (!reading_count && opcode != OPENRT64_TELEMETRY_PERIOD))) {
+	const struct openrt64_message request = { .opcode = opcode, .sequence = 1U, .value = value };
+	struct openrt64_command command;
+	if ((!writing && !reading_count && opcode != OPENRT64_TELEMETRY_PERIOD) ||
+	    openrt64_command_init(&command, &request) == OPENRT64_COMMAND_INVALID) {
 		fprintf(stderr, "IVSHMEM FAIL: invalid telemetry command\n");
 		return EXIT_FAILURE;
 	}
@@ -73,49 +76,32 @@ int run_ivshmem_telemetry_command(struct openrt64_channel *channel, uint8_t opco
 		return EXIT_FAILURE;
 	}
 
-	const struct openrt64_message request = { .opcode = opcode, .sequence = 1U, .value = value };
 	const uint64_t deadline = now_ms() + COMMAND_TIMEOUT_MS;
-	enum openrt64_channel_result result;
-	do {
-		result = send_request(channel, &client, &request);
-		if (result == OPENRT64_CHANNEL_OK) {
+	while (now_ms() < deadline) {
+		const enum openrt64_command_result last = command.result;
+		const enum openrt64_command_result result = openrt64_command_poll(&command, channel, &client);
+		if (result != OPENRT64_COMMAND_WAITING_TO_SEND && result != OPENRT64_COMMAND_WAITING_FOR_REPLY) {
 			break;
 		}
-		if (result != OPENRT64_CHANNEL_FULL && result != OPENRT64_CHANNEL_RESETTING) {
-			break;
+		if (result == last) {
+			pause_ms(1);
 		}
-		pause_ms(1);
-	} while (now_ms() < deadline);
-	if (result != OPENRT64_CHANNEL_OK) {
+	}
+
+	const enum openrt64_command_result result = openrt64_command_stop(&command);
+	if (result == OPENRT64_COMMAND_CONFIRMED) {
+		printf("%s=%" PRIu32 "\n", reading_count ? "telemetry_count" : "telemetry_period_ms",
+		       command.reply_value);
+		return EXIT_SUCCESS;
+	}
+	if (result == OPENRT64_COMMAND_REJECTED) {
+		fprintf(stderr, "IVSHMEM FAIL: guest rejected the telemetry command\n");
+		return EXIT_FAILURE;
+	}
+	if (result == OPENRT64_COMMAND_NOT_SENT) {
 		fprintf(stderr, "IVSHMEM FAIL: telemetry command could not be submitted\n");
 		return EXIT_FAILURE;
 	}
-
-	uint8_t frame[OPENRT64_FRAME_SIZE];
-	while (now_ms() < deadline) {
-		result = openrt64_channel_receive(channel, &client, frame);
-		if (result == OPENRT64_CHANNEL_EMPTY) {
-			pause_ms(1);
-			continue;
-		}
-		struct openrt64_message reply;
-		if (result != OPENRT64_CHANNEL_OK || openrt64_decode(&reply, frame) != 0 ||
-		    reply.sequence != request.sequence) {
-			break;
-		}
-		if (reply.opcode == (OPENRT64_SEMANTIC_ERROR | OPENRT64_RESPONSE) && reply.value == 1U) {
-			fprintf(stderr, "IVSHMEM FAIL: guest rejected the telemetry command\n");
-			return EXIT_FAILURE;
-		}
-		if (reply.opcode != (opcode | OPENRT64_RESPONSE) || (writing && reply.value != value) ||
-		    (!reading_count && (reply.value < OPENRT64_TELEMETRY_MIN_MS ||
-				       reply.value > OPENRT64_TELEMETRY_MAX_MS))) {
-			break;
-		}
-		printf("%s=%" PRIu32 "\n", reading_count ? "telemetry_count" : "telemetry_period_ms", reply.value);
-		return EXIT_SUCCESS;
-	}
-
 	if (writing) {
 		fprintf(stderr, "IVSHMEM UNKNOWN: period write was submitted without a confirmed reply. "
 			"Read the current period before retrying.\n");

@@ -448,6 +448,9 @@ RX_PATH_OUTCOMES = {
     "socket_copy": (4,), "expired": (4,), "mismatch": (4,), "matched": (4,),
 }
 RX_SOCKET_OUTCOMES = ("expired", "mismatch", "matched")
+RX_POLL_OUTCOMES = ("no_wait", "deadline", "select_stop", "socket_error", "expired", "matched", "frame_budget")
+RX_POLL_TERMINAL_CALL = ("socket_error", "expired", "matched")
+RX_POLL_FRAME_BUDGET = 4
 
 
 def read_rx_paths(lines, phase, descriptors, begin, end, cutoffs):
@@ -492,8 +495,106 @@ def describe_rx_path_miss(phase, slot, path, cutoff, anchors, frequency):
           f"outcome={path['outcome']} consumer={consumer}")
 
 
+def read_rx_polls(lines, phase, slots, socket_reads, paths, cutoff_offset, anchors, frequency):
+    rows = phase_rows(lines, "RX_POLL", phase)
+    if [int(row["slot"]) for row in rows] != list(slots):
+        raise ValueError(f"Incomplete or unordered {phase} guest RX poll trace.")
+    begin, end = int(anchors[1]["before"]), int(anchors[2]["after"])
+    consumed = defaultdict(list)
+    for path in paths.values():
+        if int(path["slot_cutoff_us"]):
+            consumed[int(path["slot_cutoff_us"])].append(path)
+    polls = {}
+    for raw in rows:
+        poll = {key: int(value) for key, value in raw.items() if key != "outcome"}
+        outcome = poll["outcome"] = raw["outcome"]
+        slot = poll["slot"]
+        trace = slots[slot]
+        release = int(trace["release_cycles"]) * HPET_TICK_NS
+        cutoff = (release + cutoff_offset) // 1000
+        deadline, initial, waits = (poll[key] for key in ("deadline_us", "initial_us", "waits"))
+        tx, enter, first, last, returned, leave = (
+            poll[key] for key in ("send_return", "enter", "first_call", "last_call", "last_return", "leave"))
+        calls, empty, rejected = (poll[key] for key in ("calls", "empty", "rejected"))
+        matched = int(trace["receive_ns"]) >= 0
+        sent = int(trace["send_ns"]) >= 0
+        if (outcome not in RX_POLL_OUTCOMES or waits not in (0, 1) or
+                (outcome == "no_wait") != (waits == 0) or (outcome == "matched") != matched or
+                (tx != 0) != sent or (tx and not begin <= tx <= end) or
+                (waits and (not sent or not begin <= tx <= enter <= leave <= end or
+                            not release // 1000 < deadline <= cutoff or initial > cutoff_offset // 1000)) or
+                (not waits and any((deadline, initial, enter, leave, calls))) or
+                min(calls, empty, rejected) < 0 or calls != empty + rejected + (outcome in RX_POLL_TERMINAL_CALL) or
+                rejected > RX_POLL_FRAME_BUDGET or
+                (rejected == RX_POLL_FRAME_BUDGET) != (outcome == "frame_budget") or
+                (calls and (initial <= 0 or not enter <= first <= last <= returned <= leave or
+                            (calls == 1 and first != last))) or
+                (not calls and any((first, last, returned))) or
+                (waits and initial <= 0 and outcome != "deadline")):
+            raise ValueError(f"Invalid {phase} guest RX poll for slot {slot}.")
+        if waits:
+            # The initial HPET read is floored to microseconds and lies between these TSC marks.
+            sampled = (deadline - initial) * 1000
+            lower, _ = guest_hpet_bounds(enter, anchors, frequency)
+            _, upper = guest_hpet_bounds(first or leave, anchors, frequency)
+            if sampled > upper or sampled + 999 < lower:
+                raise ValueError(f"Initial budget disagrees with the {phase} RX poll for slot {slot}.")
+        if matched:
+            received = release + sum(int(trace[key]) for key in ("start_error_ns", "prepare_ns", "send_ns",
+                                                                  "receive_ns"))
+            if (returned != int(socket_reads[slot]["read"]) or tx != int(socket_reads[slot]["send_return"]) or
+                    received >= deadline * 1000):
+                raise ValueError(f"Matched reply disagrees with the {phase} RX poll for slot {slot}.")
+        reads = consumed[cutoff]
+        if (sum(path["outcome"] == "mismatch" for path in reads) > rejected or
+                any(not calls or not first <= int(path["finish"]) <= returned or
+                    (path["outcome"] in ("matched", "expired") and
+                     (path["outcome"] != outcome or int(path["finish"]) != returned)) for path in reads)):
+            raise ValueError(f"Guest RX paths disagree with the {phase} RX poll for slot {slot}.")
+        polls[slot] = poll
+    return polls
+
+
+def poll_cutoff_relation(stamp, cutoff, anchors, frequency):
+    if not stamp:
+        return "unobserved"
+    lower, upper = guest_hpet_bounds(stamp, anchors, frequency)
+    return "before" if upper < cutoff else "after" if lower >= cutoff else "uncertain"
+
+
+def describe_rx_poll_miss(phase, slot, poll, path, cutoff, anchors, frequency):
+    queue = int(path["queue"])
+    if not queue or not poll["calls"]:
+        queue_mark = "unobserved"
+    elif queue < poll["first_call"]:
+        queue_mark = "before_first_call"
+    elif queue < poll["last_call"]:
+        queue_mark = "before_last_call"
+    elif queue <= poll["last_return"]:
+        queue_mark = "during_last_call"
+    else:
+        queue_mark = "after_last_return"
+    deadline = poll["deadline_us"] * 1000 if poll["waits"] else cutoff // 1000 * 1000
+    brackets = " ".join(f"{key}={poll_cutoff_relation(poll[key], deadline, anchors, frequency)}"
+                        for key in ("send_return", "enter", "first_call", "last_return", "leave"))
+    print(f"    rx_poll_miss {phase} slot={slot} outcome={poll['outcome']} initial_us={poll['initial_us']} "
+          f"calls={poll['calls']} empty={poll['empty']} rejected={poll['rejected']} "
+          f"queue_mark={queue_mark} {brackets}")
+
+
+def describe_rx_polls(phase, polls, anchors, frequency):
+    outcomes = Counter(poll["outcome"] for poll in polls.values())
+    exhausted = sum(poll["waits"] and poll["initial_us"] <= 0 for poll in polls.values())
+    sent_no_wait = sum(poll["send_return"] != 0 and not poll["waits"] for poll in polls.values())
+    tx_late = sum(poll_cutoff_relation(poll["send_return"], poll["deadline_us"] * 1000,
+                                       anchors, frequency) == "after" for poll in polls.values() if poll["waits"])
+    print(f"  rx_poll {phase} sent_no_wait={sent_no_wait} entry_exhausted={exhausted} "
+          f"send_return_after_deadline={tx_late} " +
+          " ".join(f"{name}={outcomes[name]}" for name in RX_POLL_OUTCOMES))
+
+
 def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=None, *, trace_wait=False,
-                        trace_rx_path=False):
+                        trace_rx_path=False, trace_rx_poll=False):
     counts, = phase_rows(lines, "WIRE_COUNT", phase)
     records = phase_rows(lines, "WIRE", phase)
     if counts["overflow"] != "0" or int(counts["count"]) != len(records):
@@ -506,12 +607,15 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
     begin, end = int(anchors[1]["before"]), int(anchors[2]["after"])
     paths = {}
     socket_reads = {}
+    polls = {}
     if trace_rx_path:
         cutoffs = {(int(slot["release_cycles"]) * HPET_TICK_NS + cutoff_offset) // 1000 for slot in slots.values()}
         paths = read_rx_paths(lines, phase, records, begin, end, cutoffs)
         socket_reads = {int(row["slot"]): row for row in phase_rows(lines, "RX", phase)}
         if socket_reads.keys() != slots.keys():
             raise ValueError(f"Incomplete {phase} socket read trace for the guest RX paths.")
+    if trace_rx_poll:
+        polls = read_rx_polls(lines, phase, slots, socket_reads, paths, cutoff_offset, anchors, frequency)
     observed = defaultdict(list)
     for row in records:
         irq, descriptor = int(row["irq"]), int(row["descriptor"])
@@ -611,6 +715,8 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
             if not matched and descriptor[1] < cutoff:
                 first_path = min(linked, key=lambda path: int(path["descriptor"]))
                 describe_rx_path_miss(phase, slot, first_path, cutoff, anchors, frequency)
+                if trace_rx_poll:
+                    describe_rx_poll_miss(phase, slot, polls[slot], first_path, cutoff, anchors, frequency)
                 report["before_unmatched"] += 1
         report["guest_descriptor"] += 1
         report["extra_descriptors"] += len(stamps) - 1
@@ -638,6 +744,8 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
         outcomes = Counter(row["outcome"] for row in paths.values())
         print(f"  rx_path {phase} descriptors={len(paths)} before_unmatched={report['before_unmatched']} " +
               " ".join(f"{name}={outcomes[name]}" for name in RX_PATH_OUTCOMES))
+    if trace_rx_poll:
+        describe_rx_polls(phase, polls, anchors, frequency)
     if late_bounds:
         print(f"    descriptor_late_ns={min(lo for lo, _ in late_bounds)}..{max(hi for _, hi in late_bounds)}")
     offset = describe_model_transmits(phase, tx_samples, frequency) if transmits is not None else None
@@ -647,13 +755,15 @@ def describe_wire_phase(lines, phase, fixture, frames, model=None, transmits=Non
 
 
 def audit_wire(log, lines, *, required=False, require_model=False, require_transmit=False, require_network=False,
-               expect_pcap=None, expect_wait=None, require_rx_path=False):
+               expect_pcap=None, expect_wait=None, require_rx_path=False, require_rx_poll=False):
     capture = log.with_suffix(".pcap")
     model_path = log.with_suffix(".e1000.log")
     fixture, pcap_enabled, trace_wait = read_fixture(log)
     require_network = require_network or not pcap_enabled or trace_wait
     use_model = require_model or require_transmit or require_network or model_path.exists()
-    trace_rx_path = require_rx_path or any(line.startswith(("PDO RX_PATH_COUNT ", "PDO RX_PATH ")) for line in lines)
+    trace_rx_poll = require_rx_poll or any(line.startswith("PDO RX_POLL ") for line in lines)
+    trace_rx_path = trace_rx_poll or require_rx_path or any(
+        line.startswith(("PDO RX_PATH_COUNT ", "PDO RX_PATH ")) for line in lines)
     if not (required or use_model or trace_rx_path or capture.exists() or
             any(line.startswith("PDO WIRE_COUNT ") for line in lines)):
         return
@@ -669,7 +779,8 @@ def audit_wire(log, lines, *, required=False, require_model=False, require_trans
         raise ValueError("Missing e1000 model TDT events.")
     return {phase: describe_wire_phase(lines, phase,
                                        [row for row in fixture if row["phase"] == phase and row["slot"] is not None],
-                                       frames, model, tx or None, trace_wait=trace_wait, trace_rx_path=trace_rx_path)
+                                       frames, model, tx or None, trace_wait=trace_wait, trace_rx_path=trace_rx_path,
+                                       trace_rx_poll=trace_rx_poll)
             for phase in ("nominal", "fault")}
 
 

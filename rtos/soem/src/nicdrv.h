@@ -19,6 +19,33 @@ enum {
 	SOEM_REOPEN_QUIET_MS = 250,
 };
 
+#if OPENRT64_SOEM_RX_POLL_TRACE
+enum pdo_poll_exit {
+	PDO_POLL_NO_WAIT,
+	PDO_POLL_DEADLINE,
+	PDO_POLL_SELECT_STOP,
+	PDO_POLL_SOCKET_ERROR,
+	PDO_POLL_EXPIRED,
+	PDO_POLL_MATCHED,
+	PDO_POLL_FRAME_BUDGET,
+};
+
+struct pdo_rx_poll {
+	uint64_t enter;
+	uint64_t leave;
+	uint64_t first_call;
+	uint64_t last_call;
+	uint64_t last_return;
+	int64_t deadline_us;
+	int64_t initial_us;
+	unsigned int waits;
+	unsigned int calls;
+	unsigned int empty;
+	unsigned int rejected;
+	enum pdo_poll_exit outcome;
+};
+#endif
+
 struct pdo_nic_timing {
 	int64_t slot_cutoff_us;
 	int64_t first_send_cycles;
@@ -40,6 +67,9 @@ struct pdo_nic_timing {
 #if OPENRT64_SOEM_RX_TRACE
 	struct openrt64_rx_stamps rx_stamps;
 	uint64_t rx_read;
+#endif
+#if OPENRT64_SOEM_RX_POLL_TRACE
+	struct pdo_rx_poll poll;
 #endif
 };
 

@@ -57,6 +57,10 @@ Run `tools/qemu/run.py --target control` to exercise COM2. The [live IVSHMEM run
 
 On 5 December 2026, three COM2 boots passed. They rejected four out-of-range values and a nonzero read argument, accepted both endpoints, and restored the default. During each 150 ms pause the 1000 ms setting produced zero samples while the release count advanced, and the 10 ms setting produced 15 samples. Three live Linux-to-Zephyr IVSHMEM runs verified readback across a client epoch change and reported 15–16 new samples per pause. The native Windows SDK regressions passed and the new device mode reached its missing-driver diagnostic control. The signed-driver path in a live Windows guest still needs qualification. See `logs/telemetry-com2.log`, `logs/telemetry-ivshmem.log` and `logs/telemetry-windows-sdk.log` under the lab directory.
 
+#### Windows control console
+
+On 14 December 2026 the [control console](QEMU_LAB.md#windows-to-zephyr-control-console) booted the Zephyr COM2 guest from Windows and accepted piped commands. It reported the 10,000 Hz guest tick rate and release count, read the initial 100 ms telemetry period, applied and read back 10 ms and 250 ms, applied 1000 ms, and read the telemetry sample counter. An independent boot restored the 100 ms default and closed at end of input. A scripted 1001 ms command failed before submission. The launcher rejected console mode for an unrelated guest target. The COM2 regression passed its existing framing, release progress and telemetry checks. The evidence is in `logs/dec14-control-*.txt` in the lab directory.
+
 #### Telemetry dispatch under backpressure
 
 The Zephyr IVSHMEM server holds at most one unexecuted request outside the eight request slots. It dispatches the held request once the reply ring has space and the epoch is current. If it observes a replacement epoch while the request is held, it drops that request and begins draining the old request ring. The server is the sole reply producer, so the available slot stays open through dispatch. An epoch change between the space check and reply publication can still invalidate a reply after a setting takes effect. A client with a missing reply can read back the current value after reconnecting.
@@ -76,6 +80,36 @@ On 4 December 2026 the Windows named-mapping test replaced a Windows client proc
 The Zephyr guest ran both endpoints against the same in-guest region. Five boots of each periodic profile passed all ten cases. The new case verified full request and reply rings, bounded discard, rejection of an old reply after acknowledgment, delivery of a fresh exchange and rejection of epoch wrap. Run the clean periodic builds as shown above. The combined run is in `channel-restart-qemu.log` under the lab logs.
 
 The 5 December 2026 Windows SDK regression also tested connection before the first server start, repeated server startup before reconnect, bounded draining, and preservation of an unacknowledged new epoch across another startup. The old epoch could neither retrieve an unread reply nor publish an old pending reply. The host result is in `logs/ivshmem-server-restart-sdk.log` under the lab directory.
+
+### Nonblocking SDK commands
+
+Include `openrt64/command.h` and link `sdk/src/command.c` with the existing channel, ring and wire sources. The command API supports the clock rate, release count, telemetry period and telemetry count reads, and the telemetry period write. It validates requests before queueing and checks the sequence, opcode and value of the reply. The Windows diagnostic peer uses the same API.
+
+Connect a client epoch, initialize an `openrt64_command` with `openrt64_command_init`, then call `openrt64_command_poll` from the client event loop. Use one active command per session and a distinct sequence for each command in that session. A poll tries one bounded channel operation. The application sets the polling schedule and can call `openrt64_command_stop` at its deadline. Inspect `reply_value` on confirmation. A pending send can wait for space. Once queued, the command waits for a matching acknowledgment without resending. After an unconfirmed outcome, open a new epoch and read back a setting before retrying a write.
+
+On 14 December 2026 the native Windows C++17 DLL test passed request validation, a full request ring followed by submission, a single queued write, acknowledgment, cancellation before submission and invalidation after an epoch change. The Windows file-mapping regression passed the 10,000-frame ring run, the client and server restart cases, telemetry readback, rejected writes, missing or mismatched acknowledgments and expiry before submission. The Linux peer payload contains the new sources and passed shell syntax validation. Its guest run remains pending. See `logs/dec14-native-sdk-commands.txt` under the lab directory.
+
+#### Native Windows command soak under CPU load
+
+Run the soak with Windows PowerShell, native Python 3 and x64 MinGW-w64 GCC on PATH.
+
+```powershell
+python .\tools\sdk\soak_commands.py --seconds 30 --workers 0
+python .\tools\sdk\soak_commands.py --seconds 90 --workers 6
+```
+
+The client and a synthetic server run in separate Windows processes over a named mapping. The client uses the C SDK DLL and checks each confirmed value. After every 256 ordinary commands, the harness pauses the server, fills the eight request slots, and lets a write expire before admission. It then measures how long a pending read takes after the server resumes. The server also applies a write and withholds its reply. The client expires the command, opens a fresh epoch, and reads back the applied value. The server rejects duplicate or out-of-order sequences and any write that expired before submission. Client and server request counts must agree.
+
+The timings use the Windows performance counter via Python. Ordinary command latency includes SDK polling and native user-mode scheduling. Queue latency starts when the server is released. Readback latency starts after the client requests the fresh epoch and includes completing its handshake. The two injected timeout windows are 10 ms before submission and 50 ms after publication. The load workers perform PBKDF2 continuously and record their consumed CPU time. These measurements characterize the Windows control path through a local mapping. Live guest transport and physical real-time timing require their own qualification.
+
+On 14 December 2026 the baseline and six-worker runs passed on the Windows 11 i7 laptop. The load workers consumed 514.12 CPU seconds during the loaded test. The native SDK regression also passed after the soak.
+
+| Run | Elapsed | Ordinary commands | Median / p99 / maximum ordinary latency | Full-queue expirations | Lost replies followed by confirmed readback |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline, no added workers | 30.06 s | 23,552 | 1.088 / 1.378 / 81.784 ms | 92 | 92 |
+| Six CPU workers | 93.33 s | 10,240 | 1.044 / 40.765 / 143.413 ms | 40 | 40 |
+
+The server audited all 35,244 requests across the two runs and saw zero duplicates. It observed zero writes that had expired before admission. With six workers, the highest observed read latency after the server resumed was 49.351 ms, and the highest readback latency across a new epoch was 41.396 ms. Logs in the lab directory are `logs/dec14-sdk-soak-baseline.txt`, `logs/dec14-sdk-soak-loaded.txt` and `logs/dec14-sdk-soak-regression.txt`.
 
 ### Windows IVSHMEM driver preflight
 
@@ -164,7 +198,7 @@ After the script prompts for a restart, wait for the next `BACKPRESSURE PASS` li
 
 On 5 December 2026, the packager verified the B7 driver under Windows kernel signing policy and read back all five files from both ISO file trees. It refused an existing image path and rejected a modified INF before writing an image. The Windows SDK and local file mapping tests passed. The guest script ran through Windows PowerShell with a simulated peer. It displayed the restart marker before the process exited, accepted the expected results, and stopped on a missing result, wrong readback or unknown write outcome. The real peer stopped at the probe on the host because there was no driver interface. See `logs/ivshmem-qualification-{package,protected,tampered,sdk,runner}.log` under the lab directory.
 
-The transfer image `ivshmem-windows-qualification.iso` has SHA-256 `9487aafac54ec2940d486102c2cdaa7c059063240ee4ee376d5f742c90a9577b`. Driver binding, effective cache behavior and live exchange remain pending in a disposable Windows guest. Microsoft offers a 90-day evaluation with registration. [Windows 11 Enterprise Evaluation](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise)
+The transfer image `ivshmem-windows-qualification.iso` has SHA-256 `9487aafac54ec2940d486102c2cdaa7c059063240ee4ee376d5f742c90a9577b`. On 14 December 2026 the packager checked the signed driver again and verified the new peer and all four other files in both trees of `ivshmem-windows-qualification-sdk-commands.iso`. Its SHA-256 is `f6e20efc32621783340993fa7ef54070451ffeb3fbdc0d4d0dd7226449ba577b`. See `logs/dec14-native-sdk-package.txt`. Driver binding, effective cache behavior and live exchange remain pending in a disposable Windows guest. Microsoft offers a 90-day evaluation with registration. [Windows 11 Enterprise Evaluation](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise)
 
 ## Emulated Ethernet and upstream SOEM
 
@@ -748,6 +782,33 @@ Three of the ten misses reached the RX worker before cutoff and crossed the pre-
 The four 100 µs boots delivered 0/256 fresh nominal samples. All 11 observed replies reached the guest descriptor after cutoff and recovery waits later rejected them as mismatches. Every observed descriptor in the 14-boot series reached a socket dequeue. There were no recorded allocation, clone, stack or socket-copy drops in those boots. The audit verified 1,792 slots and safe-output recovery in all 28 phases. These are results for the instrumented guest. The added timestamp reads and the probe's short interrupt locks can affect the timing.
 
 The earlier wire trace passed a TCP loopback smoke boot, and the new path probe passed a second TCP boot using PCAP without the model trace. Both functional SOEM boots and the raw Ethernet regression passed. Offline replay accepted 86 earlier captures. The audit rejected missing and duplicate path rows, the wrong descriptor key, reversed checkpoints, a missing dequeue and socket outcomes or wait identifiers that contradicted the guest match. Artifacts and replay output are under `logs/soem-guest-rx-path`.
+
+#### SOEM receive polling and remaining slot budget
+
+The optional probe records one row per slot after each phase. It stores the effective SOEM deadline, the remaining whole microseconds from the initial HPET check, TSC checkpoints for wait entry and exit and the first and last nonblocking socket calls. It also counts empty reads and rejected frames and records what ended the wait. The audit ties accepted and expired scheduled replies to the socket checkpoint, checks the initial budget against the calibrated TSC interval and uses those bounds to compare socket activity with the effective deadline. The queue checkpoint precedes FIFO insertion. The measurements include the cost of the extra TSC checkpoints. [Capture commands](QEMU_LAB.md#build-qemu-with-the-e1000-model-trace)
+
+On 12 December 2026, 16 WHPX boots ran with one vCPU, UDP loopback, PCAP disabled and no added CPU workers. The audit checked 2,048 slots across both interrupt-controller modes. Safe-output recovery completed in all 32 phases.
+
+| Profile | Boots | Fresh nominal samples | Boots meeting both nominal timing goals |
+| --- | ---: | ---: | ---: |
+| 1 ms, IRQchip off | 5 | 320/320 | 0 |
+| 1 ms, IRQchip on | 5 | 320/320 | 2 |
+| 100 µs, IRQchip off | 3 | 0/192 | 0 |
+| 100 µs, IRQchip on | 3 | 0/192 | 0 |
+
+At 1 ms, seven replies with descriptors observed before cutoff went unmatched. All seven were in fault-phase slot 10, after the injected slot-8 overrun and skipped slot 9. In every case the send returned before the effective deadline.
+
+| What the original SOEM wait did | Replies |
+| --- | ---: |
+| Made no socket call because the initial HPET check was 17–136 µs past the deadline | 4 |
+| Made one empty call before the pre-enqueue checkpoint and exited after cutoff | 2 |
+| Made its first call 32–43 µs after cutoff and expired the reply that it dequeued | 1 |
+
+In three of the four no-call cases, the wait entry checkpoint still preceded the deadline. In the two empty-call cases, the last socket return was 198–209 µs and 292–305 µs before cutoff, respectively. One of those replies reached the pre-enqueue checkpoint before cutoff, and recovery later consumed both. A separate unloaded smoke boot had a nominal slot-47 miss with the same no-call pattern. Its initial HPET check was 2 µs late and the next slot rejected the earlier reply. These checkpoints locate the gaps between send return, the first budget check and the next socket call. Host scheduler events and finer guest checkpoints would help identify which operations or scheduling intervals consumed that time.
+
+At 100 µs, all 18 scheduled receive waits had used their budget by the initial check and made no socket call. TSC bounds placed 15 of the 18 send returns after the effective deadline. All 18 observed reply descriptors were after cutoff. The tested 100 µs profile has a 20 µs receive guard, leaving at most 80 µs from slot release to receive cutoff.
+
+Four exploratory 1 ms boots with three CPU workers delivered 256/256 fresh nominal samples. Three fault-phase replies had on-time descriptors and went unmatched. Two waits had no initial budget and one began its first socket call after cutoff. The TCP capture with PCAP, two functional SOEM boots and the raw Ethernet check also passed. Offline replay accepted all 22 new captures and 103 earlier captures. The audit rejected eight corrupt traces covering missing or duplicate rows, inconsistent timing or call accounting and an outcome that contradicted the socket match. Evidence is archived under `logs/soem-guest-rx-poll`.
 
 #### Timing stages under Windows CPU load
 

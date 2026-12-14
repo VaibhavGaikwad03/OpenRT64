@@ -1,9 +1,12 @@
-"""Exercise the OpenRT64 management protocol over an isolated QEMU serial link."""
+"""Use the OpenRT64 management protocol over an isolated QEMU serial link."""
 # SPDX-License-Identifier: MIT
 
+from contextlib import contextmanager
+from itertools import count
 import socket
 import struct
 import subprocess
+import sys
 import time
 
 
@@ -79,7 +82,8 @@ def check_telemetry(peer):
     return increment
 
 
-def run_control(cmd, log):
+@contextmanager
+def control_guest(cmd, log):
     with socket.socket() as listener, log.open("wb") as serial:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -87,7 +91,8 @@ def run_control(cmd, log):
         port = listener.getsockname()[1]
         cmd = [*cmd, "-chardev", f"socket,id=control,host=127.0.0.1,port={port},nodelay=on",
                "-serial", "chardev:control"]
-        with subprocess.Popen(cmd, stdout=serial, stderr=subprocess.STDOUT) as process:
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=serial,
+                              stderr=subprocess.STDOUT) as process:
             try:
                 peer, _ = listener.accept()
                 with peer:
@@ -98,36 +103,93 @@ def run_control(cmd, log):
                             raise RuntimeError("The control guest did not report readiness.")
                         time.sleep(0.025)
 
-                    request(peer, 1, 0x01020304, split=True)
-                    rate = expect_reply(peer, 1, 0x01020304)
-                    if rate != 10000:
-                        raise RuntimeError(f"Unexpected guest tick rate {rate}.")
-                    request(peer, 2, 2)
-                    before = expect_reply(peer, 2, 2)
-                    time.sleep(0.15)
-                    request(peer, 2, 3)
-                    after = expect_reply(peer, 2, 3)
-                    if after <= before:
-                        raise RuntimeError("The periodic count did not increase during peer silence.")
-
-                    request(peer, 1, 4, version=2)
-                    request(peer, 1, 5, reserved=1)
-                    request(peer, 1, 6, value=1)
-                    if expect_reply(peer, 0x7f, 6) != 1:
-                        raise RuntimeError("Unexpected protocol error code for a nonzero request value.")
-                    request(peer, 0x21, 7)
-                    if expect_reply(peer, 0x7f, 7) != 1:
-                        raise RuntimeError("Unexpected protocol error code for an unknown operation.")
-                    request(peer, 2, 8, split=True)
-                    final = expect_reply(peer, 2, 8)
-                    if final < after:
-                        raise RuntimeError("The guest release counter went backward.")
-                    telemetry_increment = check_telemetry(peer)
+                    yield peer
             finally:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
 
+
+def run_control(cmd, log):
+    with control_guest(cmd, log) as peer:
+        request(peer, 1, 0x01020304, split=True)
+        rate = expect_reply(peer, 1, 0x01020304)
+        if rate != 10000:
+            raise RuntimeError(f"Unexpected guest tick rate {rate}.")
+        request(peer, 2, 2)
+        before = expect_reply(peer, 2, 2)
+        time.sleep(0.15)
+        request(peer, 2, 3)
+        after = expect_reply(peer, 2, 3)
+        if after <= before:
+            raise RuntimeError("The periodic count did not increase during peer silence.")
+
+        request(peer, 1, 4, version=2)
+        request(peer, 1, 5, reserved=1)
+        request(peer, 1, 6, value=1)
+        if expect_reply(peer, SEMANTIC_ERROR, 6) != 1:
+            raise RuntimeError("Unexpected protocol error code for a nonzero request value.")
+        request(peer, 0x21, 7)
+        if expect_reply(peer, SEMANTIC_ERROR, 7) != 1:
+            raise RuntimeError("Unexpected protocol error code for an unknown operation.")
+        request(peer, 2, 8, split=True)
+        final = expect_reply(peer, 2, 8)
+        if final < after:
+            raise RuntimeError("The guest release counter went backward.")
+        telemetry_increment = check_telemetry(peer)
+
     print(f"Control PASS tick_rate={rate} releases_before={before} releases_after={after} "
           f"releases_final={final} malformed_and_unknown_cases=4 "
           f"telemetry_slow_increment=0 telemetry_fast_increment={telemetry_increment}. See {log}", flush=True)
+
+
+CONTROL_COMMANDS = "Enter status, get-period, get-count, set-period MS (10..1000), help, or exit."
+
+
+def run_console(cmd, log):
+    interactive = sys.stdin.isatty()
+    with control_guest(cmd, log) as peer:
+        sequences = count(1)
+
+        def exchange(opcode, value=0):
+            sequence = next(sequences) & 0xffffffff
+            request(peer, opcode, sequence, value)
+            return expect_reply(peer, opcode, sequence)
+
+        print(f"OpenRT64 control guest ready. Logging to {log}", flush=True)
+        if interactive:
+            print(CONTROL_COMMANDS)
+        while True:
+            try:
+                words = input("openrt64> " if interactive else "").split()
+            except EOFError:
+                return
+            if not words:
+                continue
+            if words == ["exit"]:
+                return
+            if words == ["help"]:
+                print(CONTROL_COMMANDS, flush=True)
+            elif words == ["status"]:
+                rate = exchange(1)
+                releases = exchange(2)
+                print(f"tick_rate_hz={rate} release_count={releases}", flush=True)
+            elif words == ["get-period"]:
+                period = exchange(TELEMETRY_PERIOD)
+                print(f"telemetry_period_ms={period}", flush=True)
+            elif words == ["get-count"]:
+                samples = exchange(TELEMETRY_COUNT)
+                print(f"telemetry_count={samples}", flush=True)
+            elif (len(words) == 2 and words[0] == "set-period" and len(words[1]) <= 4
+                  and words[1].isascii() and words[1].isdigit() and 10 <= int(words[1]) <= 1000):
+                period = int(words[1])
+                try:
+                    if exchange(SET_TELEMETRY_PERIOD, period) != period:
+                        raise RuntimeError("The acknowledgment echoed a different period.")
+                except (OSError, RuntimeError) as error:
+                    raise RuntimeError(f"Period write outcome is unknown. Ending the demo. {error}") from error
+                print(f"telemetry_period_ms={period}", flush=True)
+            elif interactive:
+                print(f"Invalid command. {CONTROL_COMMANDS}", file=sys.stderr)
+            else:
+                raise RuntimeError(f"Invalid command: {' '.join(words)}. {CONTROL_COMMANDS}")

@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
-from control import run_control
+from control import run_console, run_control
 from correlate_pdo import audit_wire, describe_tx_stages, slots_for
 from raw_ethernet import exchange_raw, exchange_soem, run_ethernet
 
@@ -77,7 +77,7 @@ def build(app, out, clean, cmake_args=(), *, conf="prj.conf"):
         f"-DPython3_EXECUTABLE={(VENV / 'python.exe').as_posix()}", *source_flags, *cmake_args,
     ]
     # West computes the source path relative to its working directory on Windows.
-    subprocess.run(cmd, cwd=app, env=env, check=True)
+    subprocess.run(cmd, cwd=app, env=env, stdin=subprocess.DEVNULL, check=True)
 
     # The pinned x86-64 board uses two ELF32 containers to keep the multiboot
     # loader away from the BIOS region. Run objcopy directly on Windows.
@@ -182,6 +182,8 @@ def main():
     parser.add_argument("--clean", action="store_true", help="configure and compile selected guests from scratch")
     parser.add_argument("--repeat", type=int, choices=range(1, 21), default=1, metavar="1..20",
                         help="number of periodic or SOEM guest boots")
+    parser.add_argument("--control-console", action="store_true",
+                        help="open an operator console for the control guest")
     parser.add_argument("--soem-sleep-release", action="store_true",
                         help="compare tick-sleep releases in the SOEM timing guest")
     parser.add_argument("--soem-period-us", type=int, choices=(100, 1000), default=1000,
@@ -217,6 +219,8 @@ def main():
                         help="capture QEMU frames and late guest e1000 descriptor observations")
     parser.add_argument("--soem-rx-path-trace", action="store_true",
                         help="follow each guest PDO descriptor through RX worker, AF_PACKET and SOEM")
+    parser.add_argument("--soem-rx-poll-trace", action="store_true",
+                        help="trace cyclic SOEM wait budget, socket polls and exit reason")
     parser.add_argument("--soem-model-trace", action="store_true",
                         help="capture e1000 model writeback and RX pin edges using patched Windows QEMU")
     parser.add_argument("--soem-model-tx-trace", action="store_true",
@@ -228,6 +232,8 @@ def main():
     parser.add_argument("--soem-no-pcap", action="store_true",
                         help="omit the QEMU PCAP filter and audit fixture and e1000 model evidence")
     args = parser.parse_args()
+    if args.control_console and args.target != "control":
+        parser.error("--control-console requires --target control")
     if args.soem_sleep_release and args.target != "soem-timing":
         parser.error("--soem-sleep-release requires --target soem-timing")
     if args.soem_period_us != 1000 and args.target != "soem-timing":
@@ -264,6 +270,8 @@ def main():
         parser.error("--soem-wire-trace requires --soem-rx-trace")
     if args.soem_rx_path_trace and not args.soem_wire_trace:
         parser.error("--soem-rx-path-trace requires --soem-wire-trace")
+    if args.soem_rx_poll_trace and not args.soem_rx_path_trace:
+        parser.error("--soem-rx-poll-trace requires --soem-rx-path-trace")
     if args.soem_model_tx_trace and not (args.soem_model_trace and args.soem_accel == "whpx"):
         parser.error("--soem-model-tx-trace requires --soem-model-trace and --soem-accel whpx")
     if args.soem_model_net_trace and not (args.soem_model_tx_trace and args.soem_transport == "udp"):
@@ -308,7 +316,11 @@ def main():
             run_guest(images, logs / f"periodic-fast-{index:02}.log", smoke=False)
     if args.target in ("all", "control"):
         images = build(ROOT / "rtos" / "control", LAB / "control", args.clean)
-        run_control(guest_command(images, "1"), logs / "control.log")
+        cmd = guest_command(images, "1")
+        if args.control_console:
+            run_console(cmd, logs / "control-console.log")
+        else:
+            run_control(cmd, logs / "control.log")
     if args.target in ("all", "ethernet"):
         images = build(ROOT / "rtos" / "raw_ethernet", LAB / "raw-ethernet", args.clean)
         run_ethernet(guest_command(images, "1"), logs / "raw-ethernet.log", QEMU_PASS_STATUS,
@@ -343,6 +355,8 @@ def main():
             name += "-wire"
         if args.soem_rx_path_trace:
             name += "-rx-path"
+        if args.soem_rx_poll_trace:
+            name += "-rx-poll"
         build_args = ["-DEXTRA_CONF_FILE=lab.conf", f"-DSOEM_SOURCE_DIR={pinned_soem().as_posix()}",
                       f"-DOPENRT64_SOEM_TIMING={'ON' if timing else 'OFF'}",
                       f"-DOPENRT64_SOEM_SPIN_RELEASE={'OFF' if args.soem_sleep_release else 'ON'}",
@@ -355,6 +369,7 @@ def main():
                       f"-DOPENRT64_SOEM_RX_TRACE={'ON' if args.soem_rx_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_WIRE_TRACE={'ON' if args.soem_wire_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_RX_PATH_TRACE={'ON' if args.soem_rx_path_trace else 'OFF'}",
+                      f"-DOPENRT64_SOEM_RX_POLL_TRACE={'ON' if args.soem_rx_poll_trace else 'OFF'}",
                       f"-DOPENRT64_SOEM_PERIOD_US={args.soem_period_us}"]
         if fast:
             build_args.append("-DCONFIG_SYS_CLOCK_TICKS_PER_SEC=100000")
@@ -439,7 +454,8 @@ def main():
                             audit_wire(log, lines, required=True, require_model=args.soem_model_trace,
                                        require_transmit=args.soem_model_tx_trace,
                                        require_network=args.soem_model_net_trace, expect_pcap=not args.soem_no_pcap,
-                                       expect_wait=args.soem_fixture_wait_trace, require_rx_path=args.soem_rx_path_trace)
+                                       expect_wait=args.soem_fixture_wait_trace, require_rx_path=args.soem_rx_path_trace,
+                                       require_rx_poll=args.soem_rx_poll_trace)
                         except (KeyError, ValueError) as error:
                             raise RuntimeError(f"Invalid QEMU PDO capture: {error}") from error
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -454,5 +470,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

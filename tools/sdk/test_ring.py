@@ -245,6 +245,7 @@ def verify_ivshmem_peer(library, sdk):
     subprocess.run(["gcc.exe", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-municode",
                     "-I", sdk / "include", tools / "ivshmem_peer.c", tools / "ivshmem_windows.c",
                     sdk / "src" / "wire.c", sdk / "src" / "ring.c", sdk / "src" / "channel.c",
+                    sdk / "src" / "command.c",
                     "-lcfgmgr32", "-o", peer], check=True)
 
     with tempfile.TemporaryDirectory(dir=BUILD) as scratch:
@@ -404,19 +405,24 @@ def verify_telemetry_commands(library, peer, backing, channel):
     print("Windows IVSHMEM telemetry commands PASS, including rejection, restart and timeout.", flush=True)
 
 
-def verify():
+def build_sdk():
     BUILD.mkdir(exist_ok=True, parents=True)
     sdk = ROOT / "sdk"
     import_lib = BUILD / "libopenrt64-sdk.dll.a"
     subprocess.run(["gcc.exe", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-shared",
                     "-I", sdk / "include", sdk / "src" / "wire.c", sdk / "src" / "ring.c",
-                    sdk / "src" / "channel.c",
+                    sdk / "src" / "channel.c", sdk / "src" / "command.c",
                     f"-Wl,--out-implib,{import_lib}", "-o", DLL], check=True)
+    return sdk, import_lib
+
+
+def verify():
+    sdk, import_lib = build_sdk()
     cpp_test = BUILD / "cpp-smoke.exe"
     subprocess.run(["g++.exe", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", sdk / "include",
                     Path(__file__).with_name("smoke.cpp"), import_lib, "-o", cpp_test], check=True)
     subprocess.run([cpp_test], check=True)
-    print("Windows C++17 SDK compile, link and round trip PASS.", flush=True)
+    print("Windows C++17 SDK ring and nonblocking command round trips PASS.", flush=True)
     library = load_sdk()
     tag = f"Local\\OpenRT64-{uuid.uuid4()}"
     with mmap.mmap(-1, 256, tagname=tag) as view:

@@ -61,6 +61,7 @@ option(OPENRT64_SOEM_TX_POOL_TEST "Exhaust the transmit pools in the QEMU timing
 option(OPENRT64_SOEM_RX_TRACE "Trace e1000 receive stages in the QEMU timing guest" OFF)
 option(OPENRT64_SOEM_WIRE_TRACE "Record scheduled PDOs at the guest receive descriptor" OFF)
 option(OPENRT64_SOEM_RX_PATH_TRACE "Follow each scheduled PDO through the guest receive path" OFF)
+option(OPENRT64_SOEM_RX_POLL_TRACE "Record the SOEM receive wait and socket polling window" OFF)
 set(OPENRT64_SOEM_PERIOD_US 1000 CACHE STRING "Scheduled PDO period in microseconds")
 if(OPENRT64_SOEM_TX_TSC AND NOT OPENRT64_SOEM_TX_TRACE)
   message(FATAL_ERROR "TSC checkpoints require the e1000 transmit trace")
@@ -87,6 +88,9 @@ if(OPENRT64_SOEM_RX_PATH_TRACE AND (NOT OPENRT64_SOEM_WIRE_TRACE OR
    CONFIG_NET_PKT_CONTROL_BLOCK_SIZE LESS 48))
   message(FATAL_ERROR "Receive-path tracing requires wire tracing and a 48-byte packet control block")
 endif()
+if(OPENRT64_SOEM_RX_POLL_TRACE AND (NOT OPENRT64_SOEM_TIMING OR NOT OPENRT64_SOEM_RX_PATH_TRACE))
+  message(FATAL_ERROR "Receive-poll tracing requires timing and receive-path tracing")
+endif()
 target_compile_definitions(app PRIVATE
   OPENRT64_SOEM_TIMING=$<BOOL:${OPENRT64_SOEM_TIMING}>
   OPENRT64_SOEM_SPIN_RELEASE=$<BOOL:${OPENRT64_SOEM_SPIN_RELEASE}>
@@ -99,6 +103,7 @@ target_compile_definitions(app PRIVATE
   OPENRT64_SOEM_RX_TRACE=$<BOOL:${OPENRT64_SOEM_RX_TRACE}>
   OPENRT64_SOEM_WIRE_TRACE=$<BOOL:${OPENRT64_SOEM_WIRE_TRACE}>
   OPENRT64_SOEM_RX_PATH_TRACE=$<BOOL:${OPENRT64_SOEM_RX_PATH_TRACE}>
+  OPENRT64_SOEM_RX_POLL_TRACE=$<BOOL:${OPENRT64_SOEM_RX_POLL_TRACE}>
   OPENRT64_SOEM_PERIOD_US=${OPENRT64_SOEM_PERIOD_US}
 )
 target_compile_options(app PRIVATE -Wall -Wextra -Werror)
@@ -161,6 +166,7 @@ target_compile_definitions(soem_core PRIVATE
   OPENRT64_SOEM_TX_POOL_TEST=$<BOOL:${OPENRT64_SOEM_TX_POOL_TEST}>
   OPENRT64_SOEM_RX_TRACE=$<BOOL:${OPENRT64_SOEM_RX_TRACE}>
   OPENRT64_SOEM_RX_PATH_TRACE=$<BOOL:${OPENRT64_SOEM_RX_PATH_TRACE}>
+  OPENRT64_SOEM_RX_POLL_TRACE=$<BOOL:${OPENRT64_SOEM_RX_POLL_TRACE}>
 )
 target_link_libraries(soem_core PRIVATE zephyr_interface)
 target_link_libraries(app PRIVATE soem_core)

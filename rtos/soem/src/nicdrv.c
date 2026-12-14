@@ -560,8 +560,26 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 {
 	struct pdo_nic_timing *timing = OPENRT64_SOEM_TIMING ? port->pdo_timing : NULL;
 	unsigned int rejected = 0;
-	for (int64_t remaining = deadline - uptime_us(); remaining > 0;
-	     remaining = deadline - uptime_us()) {
+#if OPENRT64_SOEM_RX_POLL_TRACE
+	struct pdo_rx_poll *poll = timing && timing->slot_cutoff_us > 0 ? &timing->poll : NULL;
+	if (poll) {
+		/* The timing guest sends one PDO frame per slot. Record unexpected extra waits. */
+		const unsigned int waits = poll->waits + 1;
+		*poll = (struct pdo_rx_poll){
+			.enter = openrt64_tx_tsc(),
+			.deadline_us = deadline,
+			.waits = waits,
+			.outcome = PDO_POLL_DEADLINE,
+		};
+	}
+#endif
+	int64_t remaining = deadline - uptime_us();
+#if OPENRT64_SOEM_RX_POLL_TRACE
+	if (poll) {
+		poll->initial_us = remaining;
+	}
+#endif
+	for (; remaining > 0; remaining = deadline - uptime_us()) {
 		/* Short recovery and cyclic waits have no room for a tick-aligned socket wait. */
 		const bool poll_receive =
 			poll_until_deadline || (OPENRT64_SOEM_TIMING && remaining < USEC_PER_MSEC);
@@ -578,6 +596,11 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 				continue;
 			}
 			if (polled < 0 || !ZVFS_FD_ISSET(port->socket, &ready) || uptime_us() >= deadline) {
+#if OPENRT64_SOEM_RX_POLL_TRACE
+				if (poll) {
+					poll->outcome = PDO_POLL_SELECT_STOP;
+				}
+#endif
 				break;
 			}
 		}
@@ -589,16 +612,45 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 			active_rx_buffer = port->incoming;
 		}
 #endif
+#if OPENRT64_SOEM_RX_POLL_TRACE
+		if (poll) {
+			poll->last_call = openrt64_tx_tsc();
+			if (poll->calls++ == 0) {
+				poll->first_call = poll->last_call;
+			}
+		}
+#endif
 		const ssize_t received = zsock_recv(port->socket, port->incoming,
 						   sizeof(port->incoming), ZSOCK_MSG_DONTWAIT);
+#if OPENRT64_SOEM_RX_POLL_TRACE
+		const uint64_t poll_return = poll ? openrt64_tx_tsc() : 0;
+		if (poll) {
+			poll->last_return = poll_return;
+		}
+#endif
 #if OPENRT64_SOEM_RX_TRACE
+#if OPENRT64_SOEM_RX_POLL_TRACE
+		const uint64_t rx_read = trace_rx && received >= 0 ?
+			(poll_return ? poll_return : openrt64_tx_tsc()) : 0;
+#else
 		const uint64_t rx_read = trace_rx && received >= 0 ? openrt64_tx_tsc() : 0;
+#endif
 		active_rx_buffer = NULL;
 #endif
 		if (received < 0 && errno != EAGAIN) {
+#if OPENRT64_SOEM_RX_POLL_TRACE
+			if (poll) {
+				poll->outcome = PDO_POLL_SOCKET_ERROR;
+			}
+#endif
 			break;
 		}
 		if (received < 0) {
+#if OPENRT64_SOEM_RX_POLL_TRACE
+			if (poll) {
+				++poll->empty;
+			}
+#endif
 			if (poll_receive) {
 				k_busy_wait(10);
 			}
@@ -608,6 +660,11 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 		if ((int64_t)k_cyc_to_us_floor64(received_cycles) >= deadline) {
 #if OPENRT64_SOEM_RX_PATH_TRACE
 			wire_socket_result(OPENRT64_RX_EXPIRED, rx_read, timing ? timing->slot_cutoff_us : 0);
+#endif
+#if OPENRT64_SOEM_RX_POLL_TRACE
+			if (poll) {
+				poll->outcome = PDO_POLL_EXPIRED;
+			}
 #endif
 			break;
 		}
@@ -626,14 +683,32 @@ static int wait_until(ecx_portt *port, uint8 idx, int64_t deadline, bool limit_p
 				}
 #endif
 			}
+#if OPENRT64_SOEM_RX_POLL_TRACE
+			if (poll) {
+				poll->rejected = rejected;
+				poll->outcome = PDO_POLL_MATCHED;
+				poll->leave = openrt64_tx_tsc();
+			}
+#endif
 			return wkc;
 		}
 		++port->rejected_frames;
 		if (limit_pdo_rx && ++rejected == PDO_RX_FRAME_BUDGET) {
 			++port->pdo_rx_budget_exhaustions;
+#if OPENRT64_SOEM_RX_POLL_TRACE
+			if (poll) {
+				poll->outcome = PDO_POLL_FRAME_BUDGET;
+			}
+#endif
 			break;
 		}
 	}
+#if OPENRT64_SOEM_RX_POLL_TRACE
+	if (poll) {
+		poll->rejected = rejected;
+		poll->leave = openrt64_tx_tsc();
+	}
+#endif
 	return EC_NOFRAME;
 }
 

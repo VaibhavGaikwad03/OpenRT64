@@ -23,7 +23,7 @@ def create_input(qemu, images, work):
     (stage / "include").mkdir(parents=True, exist_ok=True)
     shutil.copytree(ROOT / "sdk" / "include" / "openrt64", stage / "include" / "openrt64",
                     dirs_exist_ok=True)
-    for name in ("channel.c", "ring.c", "wire.c"):
+    for name in ("channel.c", "command.c", "ring.c", "wire.c"):
         shutil.copyfile(ROOT / "sdk" / "src" / name, stage / name)
     for name in ("ivshmem_peer.c", "ivshmem_peer.h"):
         shutil.copyfile(ROOT / "tools" / "sdk" / name, stage / name)

@@ -49,6 +49,12 @@ $lab = if ($env:OPENRT64_LAB_DIR) { $env:OPENRT64_LAB_DIR } else { '.\build\lab'
 
 The runner builds and boots Zephyr's stock sample, both periodic profiles, a diagnostic control guest and a raw Ethernet guest. Use `--clean --repeat 5` for a clean build and five boots of each periodic profile. The GPLv3 SOEM guests run separately with `--target soem` for functional tests or `--target soem-timing` for a 1 ms PDO trace. The control and Ethernet fixtures use loopback only. [QEMU lab](docs/QEMU_LAB.md) · [Component tests](docs/COMPONENT_LAB.md)
 
+To try live Windows-to-Zephyr control after setup, run the command below and enter `status`, `get-period`, `set-period 250`, and `get-period` to read the new setting. Enter `exit` to shut down the demo guest. [Control console](docs/QEMU_LAB.md#windows-to-zephyr-control-console)
+
+```powershell
+& (Join-Path $lab 'venv\Scripts\python.exe') .\tools\qemu\run.py --target control --control-console
+```
+
 ## Documentation
 
 - [Architecture decision and alternatives](docs/ARCHITECTURE.md)
